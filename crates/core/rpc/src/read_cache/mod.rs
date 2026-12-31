@@ -5,3 +5,4 @@ pub mod auth;
 
 #[cfg(any(test, feature = "drc-test-support"))]
 pub mod fixture;
+pub mod frame;
