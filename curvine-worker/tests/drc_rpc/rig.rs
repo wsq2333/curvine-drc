@@ -61,12 +61,20 @@ pub struct Rig {
     pub nodes: Vec<Node>,
     pub binding: Binding,
     pub router: Arc<Router>,
+    pub other: Option<Arc<Router>>,
 }
 
 impl Rig {
     pub async fn new(count: u32) -> Self {
+        Self::with_options(count, 4 << 20, false).await
+    }
+    pub async fn with_options(count: u32, size: u32, dual: bool) -> Self {
         let origin = Origin::start().await;
-        let binding = origin.source.mount().binding("fixture", 4 << 20).unwrap();
+        let alternate = dual.then(|| origin.other_source());
+        let other_binding = alternate
+            .as_ref()
+            .map(|s| s.mount().binding("second", size).unwrap());
+        let binding = origin.source.mount().binding("fixture", size).unwrap();
         let until = Instant::now() + Duration::from_secs(90);
         let mut listeners = vec![];
         let mut peers = vec![];
@@ -91,7 +99,17 @@ impl Rig {
             });
         }
         peers.push(Peer::Reader("reader".into()));
+        if dual {
+            peers.push(Peer::Reader("other".into()));
+        }
         let mut identities = directory(peers, until);
+        let other_client = dual.then(|| {
+            ClientAuth::new(
+                identities.pop().unwrap(),
+                "worker.invalid".try_into().unwrap(),
+            )
+            .unwrap()
+        });
         let client = ClientAuth::new(
             identities.pop().unwrap(),
             "worker.invalid".try_into().unwrap(),
@@ -106,8 +124,8 @@ impl Rig {
                 tasks: 128,
                 waiters: 128,
                 per_key: 64,
-                heads: 1,
-                gets: 1,
+                heads: if dual { 2 } else { 1 },
+                gets: if dual { 2 } else { 1 },
                 bytes: 8 << 20,
             }));
             let mount = Mount {
@@ -118,11 +136,22 @@ impl Rig {
                     expires: until,
                 }],
             };
+            let mut mounts = vec![mount];
+            if let (Some(source), Some(b)) = (&alternate, &other_binding) {
+                mounts.push(Mount {
+                    source: source.clone(),
+                    binding: b.clone(),
+                    grants: vec![Grant {
+                        subject: "other".into(),
+                        expires: until,
+                    }],
+                });
+            }
             let svc = Arc::new(
                 Service::new(
                     auth.identity().peer.clone(),
                     1,
-                    vec![mount],
+                    mounts,
                     budget,
                     Duration::from_secs(60),
                     Duration::from_secs(12),
@@ -151,6 +180,21 @@ impl Rig {
             });
             nodes.push(Node { svc, exit, server });
         }
+        let other = other_client.zip(other_binding).map(|(auth, b)| {
+            let snap = Snapshot {
+                cluster: b.cluster.clone(),
+                epoch: 1,
+                members: members.clone(),
+            };
+            let limits = ClientLimits {
+                connections: 4,
+                idle: 2,
+                idle_time: Duration::from_secs(10),
+                bytes: 8 << 20,
+            };
+            let pool = Pool::new(b, auth, until, snap, until, limits).unwrap();
+            Arc::new(Router::new(pool, Arc::new(NoRefresh), Duration::from_secs(10)).unwrap())
+        });
         let snap = Snapshot {
             cluster: binding.cluster.clone(),
             epoch: 1,
@@ -170,6 +214,7 @@ impl Rig {
             nodes,
             binding,
             router,
+            other,
         }
     }
     pub async fn open(&self, name: &str) -> Box<PageReader> {
@@ -184,6 +229,10 @@ impl Rig {
     }
     pub async fn close(mut self) {
         self.router.pool.revoke();
+        if let Some(other) = self.other {
+            other.pool.revoke();
+            assert_eq!(other.pool.usage(), (0, 0, 0));
+        }
         for node in self.nodes {
             node.close().await;
         }

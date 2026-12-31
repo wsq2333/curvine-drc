@@ -45,7 +45,18 @@ pub struct Partition {
     pub pages: Pages,
 }
 
+#[cfg(feature = "drc-test-support")]
+#[derive(Default)]
+pub struct Faults {
+    pub cut: AtomicBool,
+    pub pause: AtomicBool,
+    pub paused: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
 pub struct Service {
+    #[cfg(feature = "drc-test-support")]
+    pub faults: Faults,
     pub(crate) budget: Arc<Budget>,
     pub(crate) worker: Peer,
     epoch: u64,
@@ -113,6 +124,8 @@ impl Service {
             worker,
             epoch,
             partitions,
+            #[cfg(feature = "drc-test-support")]
+            faults: Faults::default(),
             live: AtomicBool::new(true),
             stop: tokio::sync::watch::channel(false).0,
         })
