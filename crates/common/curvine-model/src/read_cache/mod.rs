@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 pub mod ring;
+pub mod wire;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RouteKey {

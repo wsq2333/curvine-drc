@@ -43,6 +43,11 @@ pub struct PageSource {
 }
 
 impl PageSource {
+    /// Local trusted state only. Never send the mount in an RPC response.
+    pub fn mount(&self) -> &CacheMount {
+        &self.view
+    }
+
     pub fn new(view: CacheMount) -> Result<Self> {
         Self::build(view, reqwest::Client::builder())
     }

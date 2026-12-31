@@ -77,6 +77,32 @@ impl ReadCachePolicy {
 }
 
 impl CacheMount {
+    /// Called by the trusted directory when provisioning a dedicated mount.
+    /// The public alias is independent of the credential-bearing fingerprint.
+    pub fn binding(
+        &self,
+        mapping_id: &str,
+        page_size: u32,
+    ) -> Option<curvine_model::read_cache::wire::Binding> {
+        let b = curvine_model::read_cache::wire::Binding {
+            cluster: self.policy.cluster.clone(),
+            domain: self.policy.domain.clone(),
+            mount_id: self.info.mount_id,
+            generation: self.policy.generation,
+            mapping_id: mapping_id.to_owned(),
+            page_size,
+            block_size: self.block,
+        };
+        b.valid().then_some(b)
+    }
+
+    pub fn same_mapping(&self, other: &Self) -> bool {
+        self.mapping == other.mapping
+            && self.policy.generation == other.policy.generation
+            && self.policy.cluster == other.policy.cluster
+            && self.policy.domain == other.policy.domain
+    }
+
     pub fn info(&self) -> &MountInfo {
         &self.info
     }
@@ -177,6 +203,20 @@ mod tests {
         assert_eq!(view.source(&r).unwrap().full_path(), "oss://bucket/root/a");
         assert!(view
             .source(&RouteKey::new("c", m.mount_id, "other", "a").unwrap())
+            .is_none());
+        let binding = view.binding("public", 1 << 20).unwrap();
+        assert!(view.binding("", 1 << 20).is_none());
+        assert!(view.binding("public", 8 << 20).is_none());
+        assert!(view.same_mapping(&view));
+        assert!(binding.route(&binding.scope("a").unwrap()).unwrap() == r);
+        let mut next = policy();
+        next.generation += 1;
+        let other = next.validate(&m, &limits, false).unwrap().unwrap();
+        assert!(!view.same_mapping(&other));
+        assert!(other
+            .binding("public", 1 << 20)
+            .unwrap()
+            .route(&binding.scope("a").unwrap())
             .is_none());
         m.access_mode = AccessMode::ReadWrite;
         assert!(policy().validate(&m, &limits, false).is_err());
