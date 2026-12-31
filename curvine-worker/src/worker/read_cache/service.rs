@@ -1,0 +1,345 @@
+// Copyright 2026 Curvine Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Dedicated read-only dispatch. Nothing here creates a listener or looks up
+//! an object through the Master, BlockStore or Transfer.
+use super::{
+    budget::Budget,
+    flight::Subscription,
+    page::Pages,
+    stat::{Metadata, Stats},
+};
+use curvine_model::read_cache::{
+    wire::{
+        valid_target, Binding,
+        Failure::{self, *},
+    },
+    PageKey,
+};
+use curvine_proto::{DrcPage, DrcScope, DrcTarget};
+use curvine_rpc::read_cache::auth::Peer;
+use curvine_ufs_opendal::read_cache::PageSource;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::time::Instant;
+
+pub struct Grant {
+    pub subject: String,
+    pub expires: Instant,
+}
+
+pub struct Mount {
+    pub source: Arc<PageSource>,
+    pub binding: Binding,
+    pub grants: Vec<Grant>,
+}
+
+pub struct Partition {
+    mount: Mount,
+    pub stats: Stats,
+    pub pages: Pages,
+}
+
+pub struct Service {
+    pub(crate) budget: Arc<Budget>,
+    pub(crate) worker: Peer,
+    epoch: u64,
+    partitions: Vec<Partition>,
+    live: AtomicBool,
+}
+
+pub struct PageReply {
+    pub data: bytes::Bytes,
+    _hold: Subscription<PageKey, bytes::Bytes>,
+}
+
+impl Service {
+    pub fn new(
+        worker: Peer,
+        epoch: u64,
+        mounts: Vec<Mount>,
+        budget: Arc<Budget>,
+        ttl: Duration,
+        load_limit: Duration,
+    ) -> Option<Self> {
+        let Peer::Worker {
+            cluster,
+            id,
+            session,
+            ..
+        } = &worker
+        else {
+            return None;
+        };
+        if epoch == 0 || *id == 0 || *session == 0 || mounts.is_empty() {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut partitions = Vec::new();
+        for m in mounts {
+            let b = &m.binding;
+            if b.cluster != *cluster
+                || m.source
+                    .mount()
+                    .binding(&b.mapping_id, b.page_size)
+                    .as_ref()
+                    != Some(b)
+                || !seen.insert((b.mount_id, b.domain.clone()))
+                || m.grants.is_empty()
+            {
+                return None;
+            }
+            let mut subjects = std::collections::HashSet::new();
+            if m.grants
+                .iter()
+                .any(|g| g.subject.is_empty() || !subjects.insert(g.subject.clone()))
+            {
+                return None;
+            }
+            partitions.push(Partition {
+                stats: Stats::new(m.source.clone(), budget.clone(), 1024, ttl, load_limit)?,
+                pages: Pages::new(m.source.clone(), budget.clone(), load_limit),
+                mount: m,
+            });
+        }
+        Some(Self {
+            budget,
+            worker,
+            epoch,
+            partitions,
+            live: AtomicBool::new(true),
+        })
+    }
+
+    pub fn budget(&self) -> &Arc<Budget> {
+        &self.budget
+    }
+    pub fn worker(&self) -> &Peer {
+        &self.worker
+    }
+    pub fn active(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+    pub fn partition(&self, b: &Binding) -> Option<&Partition> {
+        self.partitions.iter().find(|p| &p.mount.binding == b)
+    }
+
+    pub fn authorize(
+        &self,
+        peer: &Peer,
+        t: &DrcTarget,
+        scope: &DrcScope,
+    ) -> Result<(&Partition, Instant), Failure> {
+        if !self.active() {
+            return Err(DrcCancelled);
+        }
+        if !valid_target(t) {
+            return Err(DrcInvalid);
+        }
+        let (Peer::Reader(subject), Peer::Worker { id, session, .. }) = (peer, &self.worker) else {
+            return Err(DrcDenied);
+        };
+        if t.worker_id != Some(*id) || t.session != Some(*session) {
+            return Err(DrcDenied);
+        }
+        let p = self
+            .partitions
+            .iter()
+            .find(|p| p.mount.binding.route(scope).is_some())
+            .ok_or(DrcDenied)?;
+        let grant = p
+            .mount
+            .grants
+            .iter()
+            .find(|g| g.subject == *subject && Instant::now() < g.expires)
+            .ok_or(DrcDenied)?;
+        if t.epoch != Some(self.epoch) {
+            return Err(DrcStaleView);
+        }
+        Ok((p, grant.expires))
+    }
+
+    pub async fn handle_stat(
+        &self,
+        peer: &Peer,
+        t: &DrcTarget,
+        scope: &DrcScope,
+        deadline: Instant,
+    ) -> Result<Arc<Metadata>, Failure> {
+        let (p, expires) = self.authorize(peer, t, scope)?;
+        let route = p.mount.binding.route(scope).ok_or(DrcDenied)?;
+        p.mount.source.mount().source(&route).ok_or(DrcDenied)?;
+        let meta = p.stats.stat(&route, deadline.min(expires)).await;
+        self.authorize(peer, t, scope)?;
+        meta
+    }
+
+    pub async fn handle_page(
+        &self,
+        peer: &Peer,
+        t: &DrcTarget,
+        page: &DrcPage,
+        deadline: Instant,
+    ) -> Result<PageReply, Failure> {
+        let desc = page.object.as_ref().ok_or(DrcInvalid)?;
+        let scope = desc.scope.as_ref().ok_or(DrcInvalid)?;
+        let (p, expires) = self.authorize(peer, t, scope)?;
+        let deadline = deadline.min(expires);
+        let b = &p.mount.binding;
+        let range = b.range(page).ok_or(DrcInvalid)?;
+        let route = b.route(scope).ok_or(DrcDenied)?;
+        let object = p
+            .mount
+            .source
+            .mount()
+            .object(
+                &route,
+                desc.length.ok_or(DrcInvalid)?,
+                desc.etag.as_deref().ok_or(DrcInvalid)?,
+            )
+            .ok_or(DrcInvalid)?;
+        let meta = self.handle_stat(peer, t, scope, deadline).await?;
+        if meta.value.object.as_ref() != Some(&object) {
+            return Err(DrcChanged);
+        }
+        let key = object
+            .page(b.page_size, page.number.ok_or(DrcInvalid)?)
+            .ok_or(DrcInvalid)?;
+        if key.range() != range {
+            return Err(DrcInvalid);
+        }
+        self.authorize(peer, t, scope)?;
+        if Instant::now() >= deadline {
+            return Err(DrcDeadline);
+        }
+        let mut hold = p.pages.read_or_join(key)?;
+        let result = hold.wait(deadline).await;
+        self.authorize(peer, t, scope)?;
+        if Instant::now() >= deadline {
+            return Err(DrcDeadline);
+        }
+        Ok(PageReply {
+            data: result?,
+            _hold: hold,
+        })
+    }
+
+    pub async fn shutdown(&self) {
+        self.live.store(false, Ordering::Release);
+        for p in &self.partitions {
+            tokio::join!(p.stats.shutdown(), p.pages.shutdown());
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::worker::read_cache::budget::fixture;
+    use curvine_config::{read_cache::ReadCachePolicy, MasterConf};
+    use curvine_model::{MountInfo, Provider};
+
+    pub fn service(worker: Peer) -> (Service, Binding) {
+        let m = MountInfo {
+            cv_path: "/cache".into(),
+            ufs_path: "oss://bucket/root".into(),
+            provider: Some(Provider::Opendal),
+            block_size: Some(8 << 20),
+            properties: [
+                ("oss.endpoint", "https://example.invalid"),
+                ("oss.accessKeyId", "fixture"),
+                ("oss.accessKeySecret", "fixture"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            ..Default::default()
+        };
+        let view = ReadCachePolicy {
+            enabled: true,
+            immutable: true,
+            cluster: "c".into(),
+            domain: "d".into(),
+            generation: 1,
+        }
+        .validate(&m, &MasterConf::default(), false)
+        .unwrap()
+        .unwrap();
+        let binding = view.binding("m", 4 << 20).unwrap();
+        let ttl = Duration::from_secs(30);
+        let mount = Mount {
+            source: Arc::new(PageSource::new(view).unwrap()),
+            binding: binding.clone(),
+            grants: vec![Grant {
+                subject: "r".into(),
+                expires: Instant::now() + ttl,
+            }],
+        };
+        (
+            Service::new(worker, 1, vec![mount], fixture(), ttl, ttl).unwrap(),
+            binding,
+        )
+    }
+    pub fn target() -> DrcTarget {
+        DrcTarget {
+            version: Some(1),
+            worker_id: Some(1),
+            session: Some(2),
+            epoch: Some(1),
+            remaining_ms: Some(5000),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_before_origin() {
+        let (s, b) = service(Peer::Worker {
+            cluster: "c".into(),
+            id: 1,
+            session: 2,
+            endpoint: "127.0.0.1:1".parse().unwrap(),
+        });
+        let mut t = target();
+        let mut scope = b.scope("key").unwrap();
+        let peer = Peer::Reader("r".into());
+        assert!(s.authorize(&peer, &t, &scope).is_ok());
+        assert!(matches!(
+            s.authorize(&Peer::Reader("x".into()), &t, &scope),
+            Err(DrcDenied)
+        ));
+        t.epoch = Some(2);
+        assert!(matches!(s.authorize(&peer, &t, &scope), Err(DrcStaleView)));
+        t = target();
+        scope.relative = Some("../outside".into());
+        assert!(matches!(
+            s.handle_stat(&peer, &t, &scope, Instant::now()).await,
+            Err(DrcDenied)
+        ));
+        let mut p = b
+            .page(
+                &curvine_proto::DrcObject {
+                    scope: b.scope("key"),
+                    length: Some(9),
+                    etag: Some("\"v1\"".into()),
+                },
+                0,
+            )
+            .unwrap();
+        p.size = Some(8 << 20);
+        assert!(matches!(
+            s.handle_page(&peer, &t, &p, Instant::now()).await,
+            Err(DrcInvalid)
+        ));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(matches!(
+            s.authorize(&peer, &t, &b.scope("key").unwrap()),
+            Err(DrcDenied)
+        ));
+        s.shutdown().await;
+        assert!(s.budget().idle());
+    }
+}
