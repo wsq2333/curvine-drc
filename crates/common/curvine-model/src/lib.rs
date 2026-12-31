@@ -162,3 +162,6 @@ pub use read_cache_reservation::{
 /// Wire-compatible marker on typed `InProgress` errors requesting worker registration.
 /// Keep this text stable: older workers match the literal prefix.
 pub const NOT_REGISTERED_PREFIX: &str = "NotRegistered:";
+
+#[cfg(feature = "distributed-read-cache")]
+pub mod read_cache;
