@@ -256,3 +256,79 @@ message FileWriteData {
 message FilesBatchWriteResponse {
     repeated bool results = 1;
 }
+
+// Dedicated DRC v1 endpoint. Presence is checked by the receiver, including
+// valid zeroes. Neither credentials nor a user-supplied origin URI travel here.
+message DrcScope {
+    optional string cluster = 1;
+    optional string domain = 2;
+    optional uint32 mount_id = 3;
+    optional uint64 generation = 4;
+    optional string mapping_id = 5;
+    optional string relative = 6;
+}
+
+message DrcTarget {
+    optional uint32 version = 1;
+    optional uint32 worker_id = 2;
+    optional uint64 session = 3;
+    optional uint64 epoch = 4;
+    optional uint64 remaining_ms = 5;
+}
+
+message DrcObject {
+    optional DrcScope scope = 1;
+    optional string etag = 2;
+    optional uint64 length = 3;
+}
+
+message DrcPage {
+    optional DrcObject object = 1;
+    optional uint32 format = 2;
+    optional uint32 size = 3;
+    optional uint64 number = 4;
+}
+
+enum DrcErrorCode {
+    DRC_UNDEFINED = 0;
+    DRC_DENIED = 1;
+    DRC_CHANGED = 2;
+    DRC_INVALID = 3;
+    DRC_NOT_FOUND = 4;
+    DRC_THROTTLED = 5;
+    DRC_ORIGIN_UNAVAILABLE = 6;
+    DRC_BUSY = 7;
+    DRC_STALE_VIEW = 8;
+    DRC_DEADLINE = 9;
+    DRC_CANCELLED = 10;
+}
+
+message DrcError {
+    optional DrcErrorCode code = 1;
+}
+
+message DrcStatRequest {
+    optional DrcTarget target = 1;
+    optional DrcScope scope = 2;
+}
+
+message DrcStatResponse {
+    optional DrcStatRequest request = 1;
+    optional DrcError error = 2;
+    optional uint64 length = 3;
+    optional int64 modified_ms = 4;
+    optional uint64 valid_ms = 5;
+    // Present exactly for a nonempty, eligible object.
+    optional string etag = 6;
+}
+
+message DrcReadPageRequest {
+    optional DrcTarget target = 1;
+    optional DrcPage page = 2;
+}
+
+// Only success carries data, in the raw frame following this header.
+message DrcReadPageResponse {
+    optional DrcReadPageRequest request = 1;
+    optional DrcError error = 2;
+}
