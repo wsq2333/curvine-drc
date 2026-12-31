@@ -14,6 +14,9 @@ use tokio::task::JoinHandle;
 
 const LENGTH: u64 = 6 * 1024 * 1024 + 17;
 const TAG: &str = "\"fixed\"";
+const REPLACED: &str = "\"v2\"";
+const PAGE: u32 = 4 << 20;
+const PINNED_LEN: u64 = 6 << 20;
 const MODIFIED: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 
 fn mount(endpoint: &str) -> CacheMount {
@@ -54,6 +57,8 @@ struct Log {
     ranges: Vec<String>,
     bytes: u64,
     signed: usize,
+    replaced: bool,
+    conditions: Vec<String>,
 }
 struct Origin {
     source: PageSource,
@@ -130,17 +135,22 @@ impl Origin {
                             tag = v.trim().into();
                         }
                     }
-                    let first = {
+                    let versioned = matches!(name, "stable" | "respects" | "ignores");
+                    let (first, replaced) = {
                         let mut events = log.lock().unwrap();
                         let first = !events.paths.iter().any(|p| p == path);
                         events.paths.push(path.into());
                         events.signed += usize::from(signed);
                         if !head {
                             events.ranges.push(range.clone());
+                            if versioned {
+                                events.conditions.push(tag.clone());
+                            }
                         }
-                        first
+                        (first, events.replaced)
                     };
                     let total = match name {
+                        _ if versioned => PINNED_LEN,
                         "trace" => LENGTH,
                         "empty" => 0,
                         "large" => (8 << 20) + 1,
@@ -178,6 +188,19 @@ impl Origin {
                         log.lock().unwrap().bytes += length;
                     } else {
                         tag = TAG.into();
+                    }
+                    if versioned {
+                        // Unlike the simple range fixture, the origin owns its ETag.
+                        let current = if replaced { REPLACED } else { TAG };
+                        if !head && tag != current && name != "ignores" {
+                            status = "412 Precondition Failed";
+                            length = 0;
+                            body = Bytes::new();
+                            extra.clear();
+                        } else if replaced && !head {
+                            body = Bytes::from(vec![0xff; length as usize]);
+                        }
+                        tag = current.into();
                     }
                     match name {
                         "redirect" => {
@@ -530,6 +553,57 @@ async fn verify_head_target_and_ranges() {
         .paths
         .iter()
         .all(|p| p.starts_with("/root/")));
+}
+
+#[tokio::test]
+async fn pin_both_pages_across_replacement() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for name in ["stable", "respects", "ignores"] {
+            let f = Origin::start().await;
+            let key = f.key(name);
+            let object = f.source.stat(&key).await.unwrap().object.unwrap();
+            assert_eq!((object.etag(), object.length()), (TAG, PINNED_LEN));
+            let first = f
+                .source
+                .read_page(&object.page(PAGE, 0).unwrap())
+                .await
+                .unwrap();
+            let split = u64::from(PAGE);
+            assert!(first.iter().copied().eq((0..split).map(byte)));
+
+            // First response fully consumed. Change the source before the next request.
+            f.seen.lock().unwrap().replaced = name != "stable";
+            let tail = f.source.read_page(&object.page(PAGE, 1).unwrap()).await;
+            if name == "stable" {
+                assert!(tail
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .eq((split..PINNED_LEN).map(byte)));
+            } else {
+                assert_eq!(tail.err(), Some(Changed), "{name}");
+            }
+            {
+                let log = f.seen.lock().unwrap();
+                assert_eq!(log.paths.len(), 3);
+                assert_eq!(log.ranges, ["bytes=0-4194303", "bytes=4194304-6291455"]);
+                assert_eq!(log.conditions, [TAG, TAG]);
+            }
+            if name != "stable" {
+                let new = f.source.stat(&key).await.unwrap().object.unwrap();
+                assert_eq!((object.etag(), new.etag()), (TAG, REPLACED));
+                let data = f
+                    .source
+                    .read_page(&new.page(PAGE, 1).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(data.len() as u64, PINNED_LEN - split);
+                assert!(data.iter().all(|&v| v == 0xff));
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
