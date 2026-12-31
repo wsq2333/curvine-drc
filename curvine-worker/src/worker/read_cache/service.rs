@@ -51,6 +51,7 @@ pub struct Service {
     epoch: u64,
     partitions: Vec<Partition>,
     live: AtomicBool,
+    pub(super) stop: tokio::sync::watch::Sender<bool>,
 }
 
 pub struct PageReply {
@@ -113,6 +114,7 @@ impl Service {
             epoch,
             partitions,
             live: AtomicBool::new(true),
+            stop: tokio::sync::watch::channel(false).0,
         })
     }
 
@@ -231,6 +233,7 @@ impl Service {
 
     pub async fn shutdown(&self) {
         self.live.store(false, Ordering::Release);
+        self.stop.send_replace(true);
         for p in &self.partitions {
             tokio::join!(p.stats.shutdown(), p.pages.shutdown());
         }

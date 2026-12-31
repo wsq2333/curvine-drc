@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod budget;
+pub mod connection;
 pub mod flight;
 pub mod page;
 pub mod service;
