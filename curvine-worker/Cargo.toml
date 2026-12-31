@@ -8,7 +8,14 @@ homepage.workspace = true
 description = "Curvine worker block storage service."
 
 [features]
-drc-test-support = ["distributed-read-cache", "curvine-rpc/drc-test-support"]
+drc-test-support = [
+    "distributed-read-cache",
+    "curvine-rpc/drc-test-support",
+    "curvine-ufs-opendal/drc-test-support",
+    "curvine-client-core/distributed-read-cache",
+    "dep:curvine-unified-fs",
+    "curvine-unified-fs/distributed-read-cache",
+]
 distributed-read-cache = [
     "curvine-rpc/distributed-read-cache",
     "curvine-config/distributed-read-cache",
@@ -33,6 +40,7 @@ fault-injection = [
 ]
 
 [dependencies]
+curvine-unified-fs = { workspace = true, optional = true }
 curvine-ufs-opendal = { workspace = true, optional = true }
 curvine-core-error = { workspace = true }
 curvine-rpc = { workspace = true }

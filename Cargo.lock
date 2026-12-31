@@ -3219,6 +3219,7 @@ dependencies = [
  "curvine-storage-spdk",
  "curvine-sys",
  "curvine-ufs-opendal",
+ "curvine-unified-fs",
  "curvine-web",
  "dashmap 5.5.3",
  "log",

@@ -388,5 +388,8 @@ fn check_response(resp: &Response<HttpBody>, get: Option<&Expected>) -> Result<(
     }
 }
 
+#[cfg(any(test, feature = "drc-test-support"))]
+pub mod test_support;
+
 #[cfg(test)]
 mod tests;

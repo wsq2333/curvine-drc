@@ -29,6 +29,7 @@ workspace = true
 optional = true
 
 [features]
+drc-test-support = ["distributed-read-cache"]
 distributed-read-cache = ["opendal-oss", "dep:reqwest", "dep:curvine-config", "curvine-config/distributed-read-cache", "curvine-model/distributed-read-cache"]
 default = ["opendal"]
 opendal = ["opendal/services-fs"]
