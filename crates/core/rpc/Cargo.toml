@@ -7,7 +7,14 @@ repository.workspace = true
 homepage.workspace = true
 description = "Curvine RPC primitives."
 
+[features]
+default = []
+distributed-read-cache = ["dep:tokio-rustls"]
+drc-test-support = ["distributed-read-cache", "dep:openssl"]
+
 [dependencies]
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
+openssl = { version = "0.10", optional = true }
 curvine-io = { workspace = true }
 curvine-metrics = { workspace = true }
 curvine-sys = { workspace = true }
@@ -25,4 +32,5 @@ log = { workspace = true }
 socket2 = { workspace = true }
 
 [dev-dependencies]
+openssl = "0.10"
 tokio = { workspace = true, features = ["test-util"] }

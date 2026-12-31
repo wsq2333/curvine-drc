@@ -28,3 +28,6 @@ pub use server::ServerConf;
 
 mod io_utils;
 pub use self::io_utils::IOUtils;
+
+#[cfg(feature = "distributed-read-cache")]
+pub mod read_cache;
