@@ -49,6 +49,13 @@ curvine-libsdk/java/target/
 !.claude/skills
 # Repo-root design notes (keep local); allow per-crate docs/ (e.g. curvine-lancedb-rs/docs).
 /docs/*
+# Track only the reviewed DRC project documents.
+!/docs/drc/
+/docs/drc/*
+!/docs/drc/DRC-SPEC.md
+!/docs/drc/ARCHITECTURE.md
+!/docs/drc/ROADMAP.md
+!/docs/drc/TESTING.md
 # Adopter logos referenced by ADOPTERS.md must be tracked
 !/docs/adopters/
 
