@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Internal page reader. No registration with UnifiedFileSystem or FUSE.
+use super::direct::DirectGrant;
 use bytes::Bytes;
 use curvine_client_core::read_cache::{
     route::{AttemptBudget, Decision, Router},
@@ -82,6 +83,8 @@ pub struct PageReader {
     object: DrcObject,
     cursor: Cursor,
     attempts: Option<AttemptBudget>,
+    direct: Option<Arc<DirectGrant>>,
+    direct_tail: bool,
 }
 
 impl PageReader {
@@ -91,6 +94,16 @@ impl PageReader {
         conditional: bool,
         deadline: Instant,
     ) -> Result<Open, Failure> {
+        Self::open_with_grant(router, relative, conditional, deadline, None).await
+    }
+
+    pub async fn open_with_grant(
+        router: Arc<Router>,
+        relative: &str,
+        conditional: bool,
+        deadline: Instant,
+        direct: Option<Arc<DirectGrant>>,
+    ) -> Result<Open, Failure> {
         if !conditional {
             return Ok(Open::Bypass);
         }
@@ -99,7 +112,13 @@ impl PageReader {
         let mut attempts = AttemptBudget::new(deadline);
         let answer = match router.request(Request::Stat(&scope), &mut attempts).await? {
             Decision::Reply(answer) => answer,
-            Decision::Direct => return Err(DrcOriginUnavailable),
+            Decision::Direct => {
+                direct
+                    .as_ref()
+                    .ok_or(DrcOriginUnavailable)?
+                    .stat(&router.pool, &scope, deadline)
+                    .await?
+            }
         };
         let Answer::Stat {
             length,
@@ -133,6 +152,8 @@ impl PageReader {
             object,
             cursor: Cursor::new(length),
             attempts: None,
+            direct,
+            direct_tail: false,
         })))
     }
 
@@ -141,6 +162,7 @@ impl PageReader {
     }
     pub fn seek(&mut self, pos: i64) -> Result<(), Failure> {
         self.cursor.seek(pos)?;
+        self.direct_tail = false;
         self.attempts = None;
         Ok(())
     }
@@ -151,6 +173,15 @@ impl PageReader {
 
     fn check(&mut self, deadline: Instant) -> Result<(), Failure> {
         self.cursor.check()?;
+        if self.direct_tail
+            && !self.cursor.tail.is_empty()
+            && !self
+                .direct
+                .as_ref()
+                .is_some_and(|grant| grant.check(&self.router.pool).is_ok())
+        {
+            return Err(self.cursor.fail(DrcDenied));
+        }
         if !self.router.pool.active() {
             return Err(self.cursor.fail(DrcDenied));
         }
@@ -174,9 +205,17 @@ impl PageReader {
         }
         let budget = self.attempts.as_mut().ok_or(DrcInvalid)?;
         let bytes = match self.router.request(Request::Page(&page), budget).await? {
-            Decision::Reply(Answer::Page(bytes)) => bytes,
+            Decision::Reply(Answer::Page(bytes)) => {
+                self.direct_tail = false;
+                bytes
+            }
             Decision::Reply(_) => return Err(DrcInvalid),
-            Decision::Direct => return Err(DrcOriginUnavailable),
+            Decision::Direct => {
+                let grant = self.direct.as_ref().ok_or(DrcOriginUnavailable)?;
+                let bytes = grant.page(&self.router.pool, &page, deadline).await?;
+                self.direct_tail = true;
+                bytes
+            }
         };
         self.cursor.install(range, bytes)
     }

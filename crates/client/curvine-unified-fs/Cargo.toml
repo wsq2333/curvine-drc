@@ -50,3 +50,4 @@ distributed-read-cache = [
     "dep:curvine-ufs-opendal",
     "curvine-ufs-opendal/distributed-read-cache",
 ]
+drc-test-support = ["distributed-read-cache", "curvine-rpc/drc-test-support"]
