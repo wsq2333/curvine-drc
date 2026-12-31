@@ -69,19 +69,29 @@ impl PageSource {
         {
             return Err(Invalid);
         }
-        let mut builder = opendal::services::Oss::default()
+        // OpenDAL 0.55 overlays the process environment one field at a time.
+        // Pin both static fields together and never mix in an ambient STS token.
+        let credential = |key: &str| {
+            p.get(key)
+                .filter(|v| {
+                    !v.is_empty() && !v.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .ok_or(Denied)
+        };
+        let id = credential(OssHdfsConf::USER_ACCESS_KEY_ID)?;
+        let secret = credential(OssHdfsConf::USER_ACCESS_KEY_SECRET)?;
+        if id.contains([':', ',']) || std::env::var_os("ALIBABA_CLOUD_SECURITY_TOKEN").is_some() {
+            return Err(Denied);
+        }
+        let builder = opendal::services::Oss::default()
             .bucket(bucket)
-            .endpoint(ep);
+            .endpoint(ep)
+            .access_key_id(id)
+            .access_key_secret(secret);
         let base = format!(
             "{}://{bucket}.{authority}",
             endpoint.scheme_str().ok_or(Invalid)?
         );
-        if let Some(id) = p.get(OssHdfsConf::USER_ACCESS_KEY_ID) {
-            builder = builder.access_key_id(id);
-        }
-        if let Some(key) = p.get(OssHdfsConf::USER_ACCESS_KEY_SECRET) {
-            builder = builder.access_key_secret(key);
-        }
         let transport = client
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -92,7 +102,10 @@ impl PageSource {
         let op = Operator::new(builder)
             .map_err(|_| Invalid)?
             .finish()
-            .layer(HttpClientLayer::new(HttpClient::with(Checked(transport))));
+            .layer(HttpClientLayer::new(HttpClient::with(Checked {
+                transport,
+                signer: format!("OSS {id}:"),
+            })));
         Ok(Self {
             view,
             op: http_metrics::instrument(op),
@@ -216,7 +229,25 @@ async fn verified<T>(
         .await
 }
 
-struct Checked(reqwest::Client);
+struct Checked {
+    transport: reqwest::Client,
+    signer: String,
+}
+
+impl Checked {
+    // The pinned OSS signer uses exactly one "OSS id:signature" header.
+    fn signed_for_mount(&self, headers: &http::HeaderMap) -> bool {
+        let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+        auth.next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix(&self.signer))
+            .is_some_and(|signature| {
+                !signature.is_empty() && !signature.contains([',', ':', ' ', '\t'])
+            })
+            && auth.next().is_none()
+            && !headers.contains_key("x-oss-security-token")
+    }
+}
 
 fn rejected() -> opendal::Error {
     opendal::Error::new(opendal::ErrorKind::Unexpected, "unverified cache response")
@@ -228,6 +259,10 @@ impl HttpFetch for Checked {
             .try_with(|a| {
                 let mut a = a.borrow_mut();
                 if a.outcome.replace(Err(Invalid)).is_some() || req.uri() != &a.target {
+                    return false;
+                }
+                if !self.signed_for_mount(req.headers()) {
+                    a.outcome = Some(Err(Denied));
                     return false;
                 }
                 match &a.get {
@@ -248,7 +283,7 @@ impl HttpFetch for Checked {
         if !allowed {
             return Err(rejected());
         }
-        let response = self.0.fetch(req).await;
+        let response = self.transport.fetch(req).await;
         let result = ATTEMPT.with(|a| {
             let mut a = a.borrow_mut();
             let result = match &response {

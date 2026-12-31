@@ -17,18 +17,22 @@ const TAG: &str = "\"fixed\"";
 const MODIFIED: &str = "Wed, 01 Jan 2025 00:00:00 GMT";
 
 fn mount(endpoint: &str) -> CacheMount {
+    mount_as(endpoint, Some("fixture"), Some("fixture"))
+}
+
+fn mount_as(endpoint: &str, id: Option<&str>, secret: Option<&str>) -> CacheMount {
     let m = MountInfo {
         cv_path: "/cache".into(),
         ufs_path: "oss://bucket/root".into(),
         provider: Some(curvine_model::Provider::Opendal),
         block_size: Some(8 << 20),
         properties: [
-            (OssHdfsConf::USER_ENDPOINT, endpoint),
-            (OssHdfsConf::USER_ACCESS_KEY_ID, "fixture"),
-            (OssHdfsConf::USER_ACCESS_KEY_SECRET, "fixture"),
+            (OssHdfsConf::USER_ENDPOINT, Some(endpoint)),
+            (OssHdfsConf::USER_ACCESS_KEY_ID, id),
+            (OssHdfsConf::USER_ACCESS_KEY_SECRET, secret),
         ]
         .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
+        .filter_map(|(k, v)| Some((k.into(), v?.into())))
         .collect(),
         ..Default::default()
     };
@@ -49,6 +53,7 @@ struct Log {
     paths: Vec<String>,
     ranges: Vec<String>,
     bytes: u64,
+    signed: usize,
 }
 struct Origin {
     source: PageSource,
@@ -68,10 +73,18 @@ fn byte(i: u64) -> u8 {
 
 impl Origin {
     async fn start() -> Self {
+        Self::start_as("fixture").await
+    }
+
+    async fn start_as(id: &'static str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let source = PageSource::build(
-            mount(&format!("http://origin.invalid:{}", addr.port())),
+            mount_as(
+                &format!("http://origin.invalid:{}", addr.port()),
+                Some(id),
+                Some("fixture"),
+            ),
             reqwest::Client::builder().resolve("bucket.origin.invalid", addr),
         )
         .unwrap();
@@ -97,11 +110,15 @@ impl Origin {
                     let name = path.strip_prefix("/root/").unwrap_or("unexpected");
                     let mut range = String::new();
                     let mut tag = String::new();
+                    let mut signed = false;
                     while let Some(line) = lines.next_line().await.unwrap() {
                         if line.is_empty() {
                             break;
                         }
                         let (k, v) = line.split_once(':').unwrap();
+                        if k.eq_ignore_ascii_case("authorization") {
+                            signed = v.trim().starts_with(&format!("OSS {id}:"));
+                        }
                         if k.eq_ignore_ascii_case("range") {
                             range = v.trim().into();
                         }
@@ -113,6 +130,7 @@ impl Origin {
                         let mut events = log.lock().unwrap();
                         let first = !events.paths.iter().any(|p| p == path);
                         events.paths.push(path.into());
+                        events.signed += usize::from(signed);
                         if !head {
                             events.ranges.push(range.clone());
                         }
@@ -228,6 +246,111 @@ impl Origin {
 async fn wait_for_disconnect(socket: &mut tokio::net::TcpStream) -> std::io::Result<usize> {
     use tokio::io::AsyncReadExt;
     socket.read(&mut [0]).await
+}
+
+#[tokio::test]
+async fn reject_unexpected_signer_before_transport() {
+    let origin = Origin::start().await;
+    let port = origin
+        .source
+        .base
+        .parse::<Uri>()
+        .unwrap()
+        .port_u16()
+        .unwrap();
+    let uri: Uri = format!("http://127.0.0.1:{port}/root/unused")
+        .parse()
+        .unwrap();
+    let checked = Checked {
+        transport: reqwest::Client::builder().no_proxy().build().unwrap(),
+        signer: "OSS fixture:".into(),
+    };
+    for case in ["missing", "wrong", "empty", "duplicate", "joined", "token"] {
+        let mut req = Request::head(uri.clone());
+        let valid = "OSS fixture:example";
+        req = match case {
+            "missing" => req,
+            "wrong" => req.header(header::AUTHORIZATION, "OSS fixture2:example"),
+            "empty" => req.header(header::AUTHORIZATION, "OSS fixture:"),
+            "joined" => req.header(header::AUTHORIZATION, format!("{valid}, {valid}")),
+            "duplicate" => req
+                .header(header::AUTHORIZATION, valid)
+                .header(header::AUTHORIZATION, valid),
+            _ => req
+                .header(header::AUTHORIZATION, valid)
+                .header("x-oss-security-token", "unused"),
+        };
+        let request = req.body(Buffer::new()).unwrap();
+        let result = verified(uri.clone(), None, checked.fetch(request)).await;
+        assert!(matches!(result, Err(Denied)), "{case}");
+    }
+    assert!(origin.seen.lock().unwrap().paths.is_empty());
+}
+
+// Never change process-wide credentials while other tests might be running.
+#[tokio::test]
+async fn explicit_mount_identity() {
+    const CASE: &str = "DRC_IDENTITY_FIXTURE";
+    let Ok(case) = std::env::var(CASE) else {
+        for mode in ["ambient", "token", "role"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .env(CASE, mode)
+                .args(["--exact", "read_cache::tests::explicit_mount_identity"]);
+            match mode {
+                "ambient" => {
+                    cmd.env("ALIBABA_CLOUD_ACCESS_KEY_ID", "ambient")
+                        .env("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "unused");
+                }
+                "token" => {
+                    cmd.env("ALIBABA_CLOUD_SECURITY_TOKEN", "unused");
+                }
+                _ => {
+                    cmd.env("ALIBABA_CLOUD_ROLE_ARN", "unused");
+                }
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated {mode} test failed"
+            );
+        }
+        return;
+    };
+
+    let ep = "http://origin.invalid";
+    for (id, secret) in [
+        (None, None),
+        (Some("fixture"), None),
+        (None, Some("fixture")),
+        (Some(""), Some("fixture")),
+        (Some("fixture"), Some(" ")),
+        (Some("a:b"), Some("fixture")),
+        (Some("fixture"), Some("bad\nvalue")),
+    ] {
+        assert!(matches!(
+            PageSource::new(mount_as(ep, id, secret)),
+            Err(Denied)
+        ));
+    }
+    if case == "token" {
+        assert!(matches!(PageSource::new(mount(ep)), Err(Denied)));
+    } else if case == "ambient" {
+        async fn read(id: &'static str) {
+            let f = Origin::start_as(id).await;
+            let object = f.source.stat(&f.key("same")).await.unwrap().object.unwrap();
+            let page = f
+                .source
+                .read_page(&object.page(4, 0).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(page.as_ref(), &[0, 1, 2, 3]);
+            let log = f.seen.lock().unwrap();
+            assert_eq!((log.signed, log.paths.len()), (2, 2));
+        }
+        tokio::join!(read("one"), read("two"));
+    }
 }
 
 #[tokio::test]
