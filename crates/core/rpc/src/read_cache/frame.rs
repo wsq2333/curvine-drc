@@ -170,6 +170,21 @@ impl Frame {
     }
 }
 
+#[cfg(feature = "drc-test-support")]
+impl Frame {
+    /// Send an intentionally incomplete response on an isolated test connection.
+    pub async fn send_prefix(&mut self, m: &Message, count: usize) -> io::Result<()> {
+        self.start()?;
+        let mut encoded = BytesMut::new();
+        m.encode(&mut encoded).map_err(|e| e.into_raw())?;
+        if count >= encoded.len() {
+            return Err(invalid());
+        }
+        self.channel.stream.write_all(&encoded[..count]).await?;
+        self.channel.stream.flush().await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
