@@ -25,3 +25,6 @@ pub use self::worker_metrics::WorkerMetrics;
 pub mod handler;
 mod replication;
 pub mod task;
+
+#[cfg(feature = "distributed-read-cache")]
+pub mod read_cache;

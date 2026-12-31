@@ -8,6 +8,12 @@ homepage.workspace = true
 description = "Curvine worker block storage service."
 
 [features]
+distributed-read-cache = [
+    "curvine-config/distributed-read-cache",
+    "curvine-model/distributed-read-cache",
+    "dep:curvine-ufs-opendal",
+    "curvine-ufs-opendal/distributed-read-cache",
+]
 default = []
 spdk = [
     "dep:curvine-storage-spdk",
@@ -25,6 +31,7 @@ fault-injection = [
 ]
 
 [dependencies]
+curvine-ufs-opendal = { workspace = true, optional = true }
 curvine-core-error = { workspace = true }
 curvine-rpc = { workspace = true }
 curvine-net = { workspace = true }
