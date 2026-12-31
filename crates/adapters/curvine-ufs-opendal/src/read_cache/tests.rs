@@ -77,6 +77,10 @@ impl Origin {
     }
 
     async fn start_as(id: &'static str) -> Self {
+        Self::with_client(id, reqwest::Client::builder()).await
+    }
+
+    async fn with_client(id: &'static str, client: reqwest::ClientBuilder) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let source = PageSource::build(
@@ -85,7 +89,7 @@ impl Origin {
                 Some(id),
                 Some("fixture"),
             ),
-            reqwest::Client::builder().resolve("bucket.origin.invalid", addr),
+            client.resolve("bucket.origin.invalid", addr),
         )
         .unwrap();
         let seen = Arc::new(Mutex::new(Log::default()));
@@ -183,6 +187,9 @@ impl Origin {
                         "denied" => status = "403 Forbidden",
                         "changed" => status = "412 Precondition Failed",
                         "unavailable" if first => status = "503 Service Unavailable",
+                        "not-found" | "gone" if first => status = "404 Not Found",
+                        "throttle" | "slow" if first => status = "429 Too Many Requests",
+                        "timeout" if first => status = "408 Request Timeout",
                         "wrong" => tag = "\"bad\"".into(),
                         "weak" => tag = "W/\"v\"".into(),
                         "missing" => tag.clear(),
@@ -210,7 +217,7 @@ impl Origin {
                     };
                     let header=format!("HTTP/1.1 {status}\r\n{extra}{validator}Last-Modified: {MODIFIED}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
                     socket.write_all(header.as_bytes()).await.unwrap();
-                    if name == "cancel" && first {
+                    if matches!(name, "cancel" | "stall") && first {
                         wait.notify_one();
                         let _ = wait_for_disconnect(&mut socket).await;
                     } else if !head {
@@ -395,6 +402,47 @@ async fn require_unambiguous_object_type_on_head_and_get() {
     for name in ["empty", "large"] {
         assert!(f.source.stat(&f.key(name)).await.unwrap().object.is_none());
     }
+}
+
+#[tokio::test]
+async fn classify_origin_failures_without_replaying_requests() {
+    let client = reqwest::Client::builder().read_timeout(Duration::from_millis(500));
+    let f = Origin::with_client("fixture", client).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for (name, error) in [("not-found", NotFound), ("throttle", Throttled)] {
+            let key = f.key(name);
+            assert_eq!(f.source.stat(&key).await.err(), Some(error));
+            assert!(f.source.stat(&key).await.is_ok());
+        }
+        for (name, error) in [
+            ("gone", NotFound),
+            ("slow", Throttled),
+            ("unavailable", Unavailable),
+            ("timeout", Unavailable),
+            ("stall", Unavailable),
+        ] {
+            let page = f.page(name, TAG, 4, 0);
+            assert_eq!(f.source.read_page(&page).await, Err(error), "{name}");
+            if name == "stall" {
+                // The server already sent valid headers before withholding the body.
+                f.pending.notified().await;
+            }
+            assert_eq!(
+                f.source.read_page(&page).await.unwrap().as_ref(),
+                &[0, 1, 2, 3]
+            );
+        }
+        for name in ["short", "length", "offset"] {
+            assert_eq!(
+                f.source.read_page(&f.page(name, TAG, 4, 0)).await,
+                Err(Invalid)
+            );
+        }
+        let log = f.seen.lock().unwrap();
+        assert_eq!((log.paths.len(), log.ranges.len()), (17, 13));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

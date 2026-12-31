@@ -22,6 +22,8 @@ pub enum SourceError {
     Denied,
     Changed,
     Unavailable,
+    NotFound,
+    Throttled,
 }
 
 use SourceError::*;
@@ -223,7 +225,22 @@ async fn verified<T>(
             async {
                 let data = call.await;
                 ATTEMPT.with(|a| a.borrow().outcome).ok_or(Invalid)??;
-                data.map_err(|_| Invalid)
+                // A body-length mismatch can also be "temporary" in OpenDAL.
+                // Only a proven transport timeout is safe to classify as unavailable.
+                data.map_err(|error| {
+                    use std::error::Error;
+                    let mut cause = error.source();
+                    while let Some(err) = cause {
+                        if err
+                            .downcast_ref::<reqwest::Error>()
+                            .is_some_and(reqwest::Error::is_timeout)
+                        {
+                            return Unavailable;
+                        }
+                        cause = err.source();
+                    }
+                    Invalid
+                })
             },
         )
         .await
@@ -304,7 +321,9 @@ fn check_response(resp: &Response<HttpBody>, get: Option<&Expected>) -> Result<(
     match status.as_u16() {
         401 | 403 => return Err(Denied),
         412 => return Err(Changed),
-        408 | 429 | 500..=599 => return Err(Unavailable),
+        404 => return Err(NotFound),
+        429 => return Err(Throttled),
+        408 | 500..=599 => return Err(Unavailable),
         _ => {}
     }
     let h = resp.headers();
