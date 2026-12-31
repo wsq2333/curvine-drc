@@ -86,3 +86,6 @@ impl FileSlice {
         self.len() == 0
     }
 }
+
+#[cfg(feature = "distributed-read-cache")]
+pub mod read_cache;

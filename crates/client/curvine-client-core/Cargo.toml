@@ -42,3 +42,9 @@ rand = { workspace = true }
 [features]
 default = []
 test-util = []
+distributed-read-cache = [
+    "curvine-config/distributed-read-cache",
+    "curvine-model/distributed-read-cache",
+    "curvine-rpc/distributed-read-cache",
+]
+drc-test-support = ["distributed-read-cache", "curvine-rpc/drc-test-support"]
