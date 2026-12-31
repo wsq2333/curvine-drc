@@ -8,6 +8,8 @@ homepage.workspace = true
 description = "Curvine UFS adapter backed by OpenDAL."
 
 [dependencies]
+curvine-config = { workspace = true, optional = true }
+reqwest = { version = "0.12", default-features = false, optional = true }
 curvine-core-error = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-io = { workspace = true }
@@ -27,6 +29,7 @@ workspace = true
 optional = true
 
 [features]
+distributed-read-cache = ["opendal-oss", "dep:reqwest", "dep:curvine-config", "curvine-config/distributed-read-cache", "curvine-model/distributed-read-cache"]
 default = ["opendal"]
 opendal = ["opendal/services-fs"]
 opendal-s3 = ["opendal", "opendal/services-s3", "dep:curvine-metrics", "dep:http"]

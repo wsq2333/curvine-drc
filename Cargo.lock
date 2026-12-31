@@ -2638,6 +2638,7 @@ dependencies = [
  "prost 0.11.9",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -3107,6 +3108,7 @@ name = "curvine-ufs-opendal"
 version = "0.6.1-alpha"
 dependencies = [
  "bytes",
+ "curvine-config",
  "curvine-core-error",
  "curvine-error",
  "curvine-fs-api",
@@ -3120,6 +3122,7 @@ dependencies = [
  "http 1.6.0",
  "log",
  "opendal",
+ "reqwest 0.12.25",
  "tokio",
 ]
 
