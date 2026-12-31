@@ -288,6 +288,13 @@ fn check_response(resp: &Response<HttpBody>, get: Option<&Expected>) -> Result<(
         }
         Ok(v)
     };
+    // OSS can serve a symlink target under the original URI with the target's
+    // ETag and length. Require a single allowed type on both HEAD and GET.
+    match one(header::HeaderName::from_static("x-oss-object-type"))? {
+        "Normal" | "Multipart" => {}
+        "Symlink" => return Err(Denied),
+        _ => return Err(Invalid),
+    }
     let len = one(header::CONTENT_LENGTH)?
         .parse::<u64>()
         .map_err(|_| Invalid)?;

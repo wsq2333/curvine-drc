@@ -118,7 +118,12 @@ impl Origin {
                         }
                         first
                     };
-                    let total = if name == "trace" { LENGTH } else { 9 };
+                    let total = match name {
+                        "trace" => LENGTH,
+                        "empty" => 0,
+                        "large" => (8 << 20) + 1,
+                        _ => 9,
+                    };
                     let mut status = "200 OK";
                     let mut extra = String::new();
                     let mut body = Bytes::new();
@@ -133,7 +138,7 @@ impl Origin {
                         let end = b.parse::<u64>().unwrap();
                         length = end - start + 1;
                         body = payload.slice(start as usize..=end as usize);
-                        if name != "whole" && name != "partial200" {
+                        if !matches!(name, "whole" | "partial200" | "link-whole") {
                             status = "206 Partial Content";
                             let reported = if name == "offset" { start + 1 } else { start };
                             let size = if name == "total" { total + 1 } else { total };
@@ -164,6 +169,21 @@ impl Origin {
                         "weak" => tag = "W/\"v\"".into(),
                         "missing" => tag.clear(),
                         _ => {}
+                    }
+                    let kind = match name {
+                        "link" => "Symlink",
+                        "link-get" | "link-whole" if !head => "Symlink",
+                        "multipart" => "Multipart",
+                        "append" => "Appendable",
+                        "unknown" => "Other",
+                        "duplicate" => "Normal\r\nx-oss-object-type: Normal",
+                        "conflict" => "Normal\r\nx-oss-object-type: Symlink",
+                        "joined" => "Normal, Symlink",
+                        "no-type" | "denied" | "changed" => "",
+                        _ => "Normal",
+                    };
+                    if !kind.is_empty() {
+                        extra.push_str(&format!("x-oss-object-type: {kind}\r\n"));
                     }
                     let validator = if tag.is_empty() {
                         String::new()
@@ -208,6 +228,50 @@ impl Origin {
 async fn wait_for_disconnect(socket: &mut tokio::net::TcpStream) -> std::io::Result<usize> {
     use tokio::io::AsyncReadExt;
     socket.read(&mut [0]).await
+}
+
+#[tokio::test]
+async fn require_unambiguous_object_type_on_head_and_get() {
+    let f = Origin::start().await;
+    let rejected = [
+        ("link", Denied),
+        ("append", Invalid),
+        ("unknown", Invalid),
+        ("duplicate", Invalid),
+        ("conflict", Invalid),
+        ("joined", Invalid),
+        ("no-type", Invalid),
+        ("denied", Denied),
+        ("changed", Changed),
+    ];
+    for (name, error) in rejected {
+        assert_eq!(
+            f.source.stat(&f.key(name)).await.err(),
+            Some(error),
+            "{name}"
+        );
+    }
+    assert!(f.seen.lock().unwrap().ranges.is_empty());
+    for (name, error) in rejected {
+        assert_eq!(
+            f.source.read_page(&f.page(name, TAG, 4, 0)).await,
+            Err(error),
+            "{name}"
+        );
+    }
+    for name in ["link-get", "link-whole", "normal", "multipart"] {
+        let object = f.source.stat(&f.key(name)).await.unwrap().object.unwrap();
+        let size = if name == "link-whole" { 9 } else { 4 };
+        let result = f.source.read_page(&object.page(size, 0).unwrap()).await;
+        if name.starts_with("link") {
+            assert_eq!(result, Err(Denied));
+        } else {
+            assert_eq!(result.unwrap().as_ref(), &[0, 1, 2, 3]);
+        }
+    }
+    for name in ["empty", "large"] {
+        assert!(f.source.stat(&f.key(name)).await.unwrap().object.is_none());
+    }
 }
 
 #[tokio::test]
