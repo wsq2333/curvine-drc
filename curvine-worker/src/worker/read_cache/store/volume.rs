@@ -190,6 +190,11 @@ impl VolumeGuard {
         require(handle.metadata()?.dev() == self.spec.device && mount_id(&handle)? == self.mount)
     }
     pub fn page_dir(&self) -> io::Result<&File> {
+        self.open_page_dir()?;
+        self.pages_dir.as_ref().ok_or_else(invalid)
+    }
+    /// Use an independent open file description for each deletion's directory sync.
+    pub fn open_page_dir(&self) -> io::Result<File> {
         self.check()?;
         let pinned = self.pages_dir.as_ref().ok_or_else(invalid)?;
         let current = directory(&self.pages)?;
@@ -198,7 +203,7 @@ impl VolumeGuard {
                 && mount_id(&current)? == self.mount
                 && mount_id(pinned)? == self.mount,
         )?;
-        Ok(pinned)
+        Ok(current)
     }
     pub fn checked_file(&self, path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()

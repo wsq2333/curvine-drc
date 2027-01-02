@@ -112,9 +112,14 @@ struct Writing {
     _retained: Arc<Charge>,
     done: oneshot::Receiver<io::Result<Completion>>,
 }
+const DELETE_SLOTS: usize = 2;
+const SLOW_DELETE: Duration = Duration::from_millis(250);
+
 struct Removing {
     ticket: u64,
     id: u64,
+    // None once the job no longer contributes to projected free space.
+    started: Option<Instant>,
     done: oneshot::Receiver<io::Result<Reclaimed>>,
 }
 
@@ -122,7 +127,7 @@ pub(super) struct Driver {
     writers: Lane,
     garbage: Lane,
     active: Vec<Writing>,
-    removing: Option<Removing>,
+    removing: Vec<Removing>,
     pub c: Coordinator,
     pub accepting: Arc<AtomicBool>,
     pub dirty: Arc<parking_lot::Mutex<std::collections::BTreeSet<u64>>>,
@@ -139,9 +144,9 @@ impl Driver {
     ) -> io::Result<Self> {
         Ok(Self {
             writers: Lane::new("drc-write", workers, workers, c.healthy.clone())?,
-            garbage: Lane::new("drc-delete", 1, 1, c.healthy.clone())?,
+            garbage: Lane::new("drc-delete", DELETE_SLOTS, DELETE_SLOTS, c.healthy.clone())?,
             active: vec![],
-            removing: None,
+            removing: Vec::with_capacity(DELETE_SLOTS),
             dirty: Default::default(),
             resume_fills: Instant::now(),
             c,
@@ -248,7 +253,8 @@ impl Driver {
                 }
             }
         }
-        if let Some(job) = &mut self.removing {
+        for i in (0..self.removing.len()).rev() {
+            let job = &mut self.removing[i];
             let id = job.id;
             match job.done.try_recv() {
                 Err(Closed) => return Err(invalid()),
@@ -256,7 +262,7 @@ impl Driver {
                 Ok(result) => {
                     let ticket = job.ticket;
                     require(self.c.deletes.running(id, ticket) && self.c.physical.remove(&id))?;
-                    self.removing = None;
+                    self.removing.swap_remove(i);
                     match result {
                         Ok(proof) => self.c.release(proof)?,
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
@@ -268,7 +274,7 @@ impl Driver {
         Ok(())
     }
 
-    fn tick(&mut self) -> io::Result<()> {
+    pub(super) fn tick(&mut self) -> io::Result<()> {
         self.reap()?;
         // Pin failures are coalesced by immutable file id. Never scan a
         // full catalog under the reader lock or invalidate a replacement.
@@ -276,19 +282,51 @@ impl Driver {
         if let Some(id) = id {
             self.c.retire(id)?;
         }
-        self.c.sweep(32)?;
-        if self.removing.is_none() {
-            let now = Instant::now();
-            if let Some((r, ticket)) = self.c.next_delete(now)? {
-                let volume = self.c.volume.clone();
-                let id = r.record.id;
-                if let Some(done) = self.garbage.sender.run(move || volume.remove(&r)) {
-                    require(self.c.physical.insert(id))?;
-                    self.removing = Some(Removing { id, ticket, done });
-                } else {
-                    self.c.deletes.defer(id, ticket, now, false)?;
-                }
+        self.maintain_deletes(Instant::now())
+    }
+
+    fn maintain_deletes(&mut self, now: Instant) -> io::Result<()> {
+        if !self.accepting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        for job in &mut self.removing {
+            if job
+                .started
+                .is_some_and(|t| now.saturating_duration_since(t) >= SLOW_DELETE)
+            {
+                // Keep the physical claim and full charge until the original
+                // ticket completes. Only the eviction estimate expires.
+                require(self.c.deletes.running(job.id, job.ticket))?;
+                self.c.deletes.project(job.id, 0);
+                job.started = None;
             }
+        }
+        if self.removing.len() >= DELETE_SLOTS {
+            return Ok(());
+        }
+        self.c.sweep(32)?;
+        // Keep normal deletion serial. Use the spare worker only for a straggler.
+        if self.removing.iter().any(|job| job.started.is_some())
+            || !self.accepting.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let Some((r, ticket)) = self.c.next_delete(now)? else {
+            return Ok(());
+        };
+        let volume = self.c.volume.clone();
+        let id = r.record.id;
+        if let Some(done) = self.garbage.sender.run(move || volume.remove(&r)) {
+            require(self.c.physical.insert(id))?;
+            self.removing.push(Removing {
+                id,
+                ticket,
+                started: Some(Instant::now()),
+                done,
+            });
+        } else {
+            self.c.deletes.defer(id, ticket, now, false)?;
         }
         Ok(())
     }
@@ -312,13 +350,185 @@ impl Driver {
         }
         self.accepting.store(false, Ordering::Release);
         drop(rx);
-        while !self.active.is_empty() || self.removing.is_some() {
+        while !self.active.is_empty() || !self.removing.is_empty() {
             self.reap()?;
             thread::sleep(Duration::from_millis(1));
         }
         Ok(())
     }
 }
+#[cfg(all(test, feature = "drc-test-support"))]
+mod deletion_tests {
+    use super::super::{coordinator::fixture, crash::write, read::Pin, record::specimen, Mode};
+    use super::*;
+
+    fn driver(c: Coordinator) -> io::Result<Driver> {
+        Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))
+    }
+
+    fn wait_for(d: &mut Driver, ready: impl Fn(&Driver) -> bool) -> io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready(d) {
+            assert!(Instant::now() < until);
+            d.reap()?;
+            thread::yield_now();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_retirement_does_not_suppress_clock() -> io::Result<()> {
+        for blocker in ["pin", "writer", "retry"] {
+            let (_tmp, mut c) = fixture();
+            let a = if blocker == "writer" {
+                let a = c.begin(specimen(1).key, b"abc")?.unwrap().id;
+                c.physical.insert(a);
+                a
+            } else {
+                write(&mut c, "a")?
+            };
+            let b = write(&mut c, "b")?;
+            write(&mut c, "c")?;
+            write(&mut c, "d")?;
+            c.ledger.limits.pages.inodes = 4;
+            let pin =
+                (blocker == "pin").then(|| Pin::acquire(&c.catalog, &c.files[&a].key).unwrap());
+            c.retire(a)?;
+            if blocker == "retry" {
+                c.volume.probe.fail_delete.store(a, Ordering::Release);
+            }
+            let mut d = driver(c)?;
+            if blocker == "retry" {
+                // Until the failure is observed, A still covers the deficit.
+                assert_eq!(d.c.deletes.expected.inodes, 1);
+                d.tick()?;
+                assert_eq!(d.removing[0].id, a);
+                wait_for(&mut d, |d| d.removing.is_empty())?;
+            }
+            assert_eq!(d.c.deletes.expected.inodes, 0);
+            // Clear recent bits, then retire B while A is still charged.
+            d.tick()?;
+            assert!(d.removing.is_empty());
+            d.tick()?;
+            assert_eq!(d.removing[0].id, b);
+            wait_for(&mut d, |d| !d.c.files.contains_key(&b))?;
+            assert!(d.c.files.contains_key(&a));
+            assert_eq!(d.c.ledger.total().inodes, 3);
+            assert!(!d.c.pressured());
+            drop(pin);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overdue_delete_loses_only_its_projection() -> io::Result<()> {
+        for fail in [false, true] {
+            let (_tmp, mut c) = fixture();
+            let a = write(&mut c, "a")?;
+            let b = write(&mut c, "b")?;
+            // Both fit below high water, but a third page is one byte over quota.
+            c.ledger.limits.pages.bytes = 3 * 4096 - 1;
+            assert!(c.begin(specimen(1).key, b"abc")?.is_none());
+            let p = c.volume.probe.clone();
+            p.pause_delete(a, !fail);
+            let mut d = driver(c)?;
+            d.tick()?;
+            d.tick()?;
+            wait_for(&mut d, |_| p.delete_held(a))?;
+            let start = d.removing[0].started.unwrap();
+            d.maintain_deletes(start + Duration::from_millis(249))?;
+            assert_eq!(d.removing.len(), 1);
+            assert_eq!(d.c.deletes.expected.inodes, 1);
+            assert!(d.c.catalog.lock().contains_key(&d.c.files[&b].key));
+            d.maintain_deletes(start + Duration::from_millis(250))?;
+            assert_eq!(d.removing.len(), 2);
+            wait_for(&mut d, |d| !d.c.files.contains_key(&b))?;
+            assert_eq!(d.c.deletes.expected.inodes, 0);
+            assert_eq!(d.c.ledger.total().bytes, 4096);
+            assert!(d.c.physical.contains(&a));
+            assert!(d.c.begin(specimen(1).key, b"abc")?.is_some());
+            if fail {
+                p.fail_delete.store(a, Ordering::Release);
+            }
+            p.resume_delete(a);
+            wait_for(&mut d, |d| d.removing.is_empty())?;
+            assert_eq!(d.c.ledger.total().inodes, 1 + u64::from(fail));
+            assert_eq!(d.c.files.contains_key(&a), fail);
+            assert!(d.c.physical.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_delete_slots_bound_eviction_and_drain_before_unlock() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        for name in ["a", "b", "c", "d"] {
+            write(&mut c, name)?;
+        }
+        c.ledger.limits.pages.inodes = 4;
+        let p = c.volume.probe.clone();
+        let spec = c.volume.spec.clone();
+        let limits = c.ledger.limits;
+        p.pause_delete(1, false);
+        p.pause_delete(2, true);
+        let mut d = driver(c)?;
+        d.tick()?;
+        d.tick()?;
+        let slow = d.removing[0].started.unwrap() + SLOW_DELETE;
+        d.maintain_deletes(slow)?;
+        wait_for(&mut d, |_| p.delete_held(1) && p.delete_held(2))?;
+        for _ in 0..8 {
+            d.maintain_deletes(Instant::now() + SLOW_DELETE)?;
+        }
+        assert_eq!(d.c.physical.len(), 2);
+        assert_eq!(d.c.ledger.total().inodes, 4);
+        assert_eq!(d.c.catalog.lock().len(), 2);
+        assert_eq!(d.c.deletes.expected.inodes, 0);
+        d.accepting.store(false, Ordering::Release);
+        let join = thread::spawn(move || d.serve(mpsc::channel().1));
+        p.resume_delete(1);
+        let reopen =
+            || Coordinator::recover(spec.clone(), Mode::OpenExisting, limits, 64, |_| true);
+        assert!(reopen().is_err());
+        assert!(!join.is_finished());
+        p.resume_delete(2);
+        join.join().unwrap()?;
+        let c = reopen()?;
+        assert_eq!(c.ledger.total().inodes, 2);
+        assert!(c.files.contains_key(&3) && c.files.contains_key(&4));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_dispatch_and_lost_result_never_refund() -> io::Result<()> {
+        for lost in [false, true] {
+            let (_tmp, mut c) = fixture();
+            let a = write(&mut c, "a")?;
+            c.retire(a)?;
+            let mut d = driver(c)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            d.garbage.sender = Submit(tx);
+            if lost {
+                d.tick()?;
+                drop(rx);
+                assert!(d.reap().is_err());
+                assert!(d.c.physical.contains(&a));
+            } else {
+                drop(rx);
+                d.tick()?;
+                assert!(d.c.physical.is_empty() && d.removing.is_empty());
+                assert!(d
+                    .c
+                    .next_delete(Instant::now() + Duration::from_secs(1))?
+                    .is_some());
+            }
+            assert_eq!(d.c.ledger.total().inodes, 1);
+            assert!(d.c.files.contains_key(&a));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::budget::Usage;
@@ -437,9 +647,9 @@ mod tests {
         c.volume.probe.fail_delete.store(a.id, Ordering::Release);
         let mut d = Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))?;
         d.tick()?;
-        assert_eq!(d.removing.as_ref().unwrap().id, a.id);
+        assert_eq!(d.removing[0].id, a.id);
         let until = Instant::now() + Duration::from_secs(5);
-        while d.removing.is_some() {
+        while !d.removing.is_empty() {
             d.reap()?;
             assert!(Instant::now() < until);
             thread::yield_now();

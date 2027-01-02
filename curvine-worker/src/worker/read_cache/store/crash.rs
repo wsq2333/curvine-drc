@@ -55,7 +55,7 @@ fn key(name: &str) -> PageKey {
         .page(1 << 20, 0)
         .unwrap()
 }
-fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
+pub(super) fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
     let r = c.begin(key(name), b"abc")?.ok_or_else(super::invalid)?;
     let id = r.id;
     let staged = c.stage(r, b"abc").inspect_err(|e| {
@@ -66,6 +66,36 @@ fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
     require(c.publish(staged, || true)?)?;
     cut("visible");
     Ok(id)
+}
+pub fn exercise_stalled_delete(root: &Path, after_unlink: bool, hook: Hook) -> io::Result<()> {
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::{Duration, Instant};
+
+    let mut c = open(root, Mode::InitEmpty)?;
+    write(&mut c, "control")?;
+    let a = write(&mut c, "target")?;
+    c.retire(a)?;
+    write(&mut c, "target")?;
+    let b = write(&mut c, "other")?;
+    c.retire(b)?;
+    let probe = c.volume.probe.clone();
+    probe.pause_delete(a, after_unlink);
+    let mut driver =
+        super::executor::Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while driver.c.files.contains_key(&b) || !probe.delete_held(a) {
+        require(Instant::now() < until)?;
+        driver.tick()?;
+        std::thread::yield_now();
+    }
+    require(driver.c.physical.contains(&a) && driver.c.ledger.total().inodes == 3)?;
+    hook(if after_unlink {
+        "slow_sync"
+    } else {
+        "slow_unlink"
+    });
+    probe.resume_delete(a);
+    Ok(())
 }
 pub fn exercise(root: &Path, init: bool, replay: bool, hook: Hook) -> io::Result<()> {
     if init || replay {

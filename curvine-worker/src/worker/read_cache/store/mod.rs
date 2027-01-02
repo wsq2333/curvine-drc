@@ -155,6 +155,8 @@ pub struct Probe {
     pub pause_verify: std::sync::atomic::AtomicBool,
     pub scratch_bytes: std::sync::atomic::AtomicUsize,
     pub fail_delete: std::sync::atomic::AtomicU64,
+    deletes: parking_lot::Mutex<std::collections::BTreeMap<u64, (bool, bool)>>,
+    delete_release: parking_lot::Condvar,
     pub fail_io: std::sync::atomic::AtomicU8,
     pub deny_space: std::sync::atomic::AtomicBool,
     paused: parking_lot::Mutex<bool>,
@@ -162,6 +164,40 @@ pub struct Probe {
 }
 #[cfg(feature = "drc-test-support")]
 impl Probe {
+    pub fn pause_delete(&self, id: u64, after_unlink: bool) {
+        assert!(self
+            .deletes
+            .lock()
+            .insert(id, (after_unlink, false))
+            .is_none());
+    }
+    pub fn delete_held(&self, id: u64) -> bool {
+        self.deletes.lock().get(&id).is_some_and(|gate| gate.1)
+    }
+    pub fn resume_delete(&self, id: u64) {
+        self.deletes.lock().remove(&id);
+        self.delete_release.notify_all();
+    }
+    fn deletion_point(&self, id: u64, after_unlink: bool) {
+        let mut gates = self.deletes.lock();
+        if let Some((phase, arrived)) = gates.get_mut(&id) {
+            if *phase == after_unlink {
+                assert!(!*arrived, "duplicate deletion");
+                *arrived = true;
+                assert!(
+                    !self
+                        .delete_release
+                        .wait_while_for(
+                            &mut gates,
+                            |map| map.contains_key(&id),
+                            std::time::Duration::from_secs(30)
+                        )
+                        .timed_out(),
+                    "missing delete release"
+                );
+            }
+        }
+    }
     fn check_io(&self, stage: u8) -> io::Result<()> {
         if self.fail_io.load(std::sync::atomic::Ordering::Acquire) == stage {
             return Err(io::Error::from_raw_os_error(libc::EIO));

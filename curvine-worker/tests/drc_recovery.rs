@@ -32,7 +32,11 @@ fn child() {
         return;
     };
     let root = std::env::current_dir().unwrap();
-    crash::exercise(&root, point.starts_with("init"), point == "replay", barrier).unwrap();
+    if point.starts_with("slow_") {
+        crash::exercise_stalled_delete(&root, point == "slow_sync", barrier).unwrap();
+    } else {
+        crash::exercise(&root, point.starts_with("init"), point == "replay", barrier).unwrap();
+    }
     panic!("missed crash point");
 }
 fn interrupt(root: &Path, point: &str) {
@@ -65,6 +69,19 @@ fn scratch() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     tmp
+}
+#[test]
+fn stalled_delete_replays_only_unfinished_generation() {
+    for (point, pages) in [("slow_unlink", 3), ("slow_sync", 2)] {
+        let tmp = scratch();
+        interrupt(tmp.path(), point);
+        assert_eq!(crash::inventory(tmp.path()).unwrap(), (3, 3, pages));
+        for _ in 0..2 {
+            assert!(crash::inspect(tmp.path()).unwrap());
+            assert_eq!(crash::inventory(tmp.path()).unwrap(), (2, 2, 2));
+            assert!(tmp.path().join("pages/0000000000000003.page").exists());
+        }
+    }
 }
 #[test]
 fn interrupted_initialization_stays_offline() {

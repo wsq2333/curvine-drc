@@ -344,6 +344,40 @@ async fn cold_objects_hot_attributes_and_reauthorization() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stalled_delete_allows_refill_and_preserves_successor() {
+    let tmp = scratch();
+    let r = rig_with_quota(&tmp, Origin::start().await, false, false, 4, 64 << 20).await;
+    let p = r.nodes[0].svc.probe().unwrap();
+    p.pause_delete(1, false);
+    for (i, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        assert_byte(&r, name, 2).await;
+        settled(&r, i + 1).await;
+    }
+    until(|| p.delete_held(1)).await;
+    let page = |id: u64| tmp.path().join(format!("pages/{id:016x}.page"));
+    timeout_at(deadline(), p.reclaimed.notified())
+        .await
+        .unwrap();
+    assert!(page(1).exists() && !page(2).exists());
+    assert_byte(&r, "a", 3).await;
+    settled(&r, 5).await;
+    timeout_at(deadline(), p.reclaimed.notified())
+        .await
+        .unwrap();
+    assert!(p.delete_held(1) && !page(3).exists() && page(5).exists());
+    p.resume_delete(1);
+    timeout_at(deadline(), p.reclaimed.notified())
+        .await
+        .unwrap();
+    assert!(!page(1).exists() && page(5).exists());
+    r.origin.seen.lock().unwrap().deny_get = true;
+    assert_byte(&r, "a", 4).await;
+    assert_eq!(p.disk_reads.load(Acquire), 1);
+    assert_eq!(r.origin.seen.lock().unwrap().ranges.len(), 5);
+    r.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn eviction_skips_pinned_generation() {
     let tmp = scratch();
     let r = rig_with_quota(&tmp, Origin::start().await, false, false, 4, 64 << 20).await;

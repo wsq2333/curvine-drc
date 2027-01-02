@@ -117,12 +117,14 @@ impl VolumeGuard {
     pub fn remove(&self, target: &Removal) -> io::Result<Reclaimed> {
         let r = &target.record;
         require(r.state == State::Retiring)?;
-        let dir = self.page_dir()?;
+        let dir = self.open_page_dir()?;
         if let Some(e) = self.evidence(r, target.owner)? {
             let name = r.name(e.temp);
             let current = self.checked_file(&self.pages.join(&name))?;
             require(Some(self.owner(&current, r.id, 1)?) == target.owner)?;
             let name = std::ffi::CString::new(name).map_err(|_| super::invalid())?;
+            #[cfg(feature = "drc-test-support")]
+            self.probe.deletion_point(r.id, false);
             #[cfg(feature = "drc-test-support")]
             if self
                 .probe
@@ -141,6 +143,8 @@ impl VolumeGuard {
             use std::os::unix::fs::MetadataExt;
             require(e.file.metadata()?.nlink() == 0)?;
         }
+        #[cfg(feature = "drc-test-support")]
+        self.probe.deletion_point(r.id, true);
         dir.sync_all()?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("deletion_sync");
