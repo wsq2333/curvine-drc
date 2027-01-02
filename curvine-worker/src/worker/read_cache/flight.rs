@@ -24,6 +24,7 @@ type Registry<K, V> = Mutex<State<K, V>>;
 struct Entry<V> {
     id: u64,
     readers: usize,
+    retained: bool,
     result: watch::Sender<Outcome<V>>,
     // None once the result is ready. Zero readers with an active task means draining.
     task: Option<AbortHandle>,
@@ -74,7 +75,7 @@ impl<K: Eq + Hash, V> Drop for Subscription<K, V> {
             return;
         };
         entry.readers -= 1;
-        if entry.readers != 0 {
+        if entry.readers != 0 || entry.retained {
             return;
         }
         if let Some(task) = entry.task.clone() {
@@ -88,8 +89,36 @@ impl<K: Eq + Hash, V> Drop for Subscription<K, V> {
     }
 }
 
+/// A fill owns no foreground waiter or task permit. It keeps only the
+/// verified result joinable until publication or an irrevocable abandonment.
+pub struct FillHold<K: Eq + Hash, V> {
+    inner: Weak<Registry<K, V>>,
+    key: K,
+    id: u64,
+}
+
+pub type Handoff<K, V> = Box<dyn FnOnce(FillHold<K, V>) + Send>;
+pub type Loaded<K, V> = (V, Option<Handoff<K, V>>);
+
+impl<K: Eq + Hash, V> Drop for FillHold<K, V> {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let mut state = inner.lock();
+        let Some(entry) = state.entries.get_mut(&self.key).filter(|e| e.id == self.id) else {
+            return;
+        };
+        entry.retained = false;
+        if entry.readers == 0 {
+            let old = state.entries.remove(&self.key);
+            drop(state);
+            drop(old);
+        }
+    }
+}
 // Construct before spawn so cancellation before the first poll is covered.
-struct Completion<K: Eq + Hash, V> {
+struct Completion<K: Clone + Eq + Hash, V> {
     inner: Weak<Registry<K, V>>,
     key: K,
     id: u64,
@@ -97,8 +126,8 @@ struct Completion<K: Eq + Hash, V> {
     done: bool,
 }
 
-impl<K: Eq + Hash, V> Completion<K, V> {
-    fn finish(&mut self, result: Result<V, Failure>) {
+impl<K: Clone + Eq + Hash, V> Completion<K, V> {
+    fn finish(&mut self, result: Result<Loaded<K, V>, Failure>) {
         self.done = true;
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -109,15 +138,35 @@ impl<K: Eq + Hash, V> Completion<K, V> {
         };
         let notify = entry.result.clone();
         entry.task = None;
+        let mut handoff = None;
+        let result = result.map(|(v, send)| {
+            if entry.readers > 0 && send.is_some() {
+                entry.retained = true;
+                handoff = send.map(|cb| {
+                    (
+                        cb,
+                        FillHold {
+                            inner: self.inner.clone(),
+                            key: self.key.clone(),
+                            id: self.id,
+                        },
+                    )
+                });
+            }
+            v
+        });
         if entry.readers == 0 || result.is_err() {
             state.entries.remove(&self.key);
         }
         drop(state);
         notify.send_replace(Some(result));
+        if let Some((cb, hold)) = handoff {
+            cb(hold);
+        }
     }
 }
 
-impl<K: Eq + Hash, V> Drop for Completion<K, V> {
+impl<K: Clone + Eq + Hash, V> Drop for Completion<K, V> {
     fn drop(&mut self) {
         if !self.done {
             self.finish(Err(DrcCancelled));
@@ -148,6 +197,13 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: Clone + Send + Sync + 'static> Fl
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<V, Failure>> + Send + 'static,
     {
+        self.join_retained(key, move || async move { load().await.map(|v| (v, None)) })
+    }
+    pub fn join_retained<F, Fut>(&self, key: K, load: F) -> Result<Subscription<K, V>, Failure>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Loaded<K, V>, Failure>> + Send + 'static,
+    {
         let waiter = self.budget.waiters.reserve(1).ok_or(DrcBusy)?;
         let mut state = self.inner.lock();
         if state.closed {
@@ -157,7 +213,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: Clone + Send + Sync + 'static> Fl
             return Err(DrcBusy);
         }
         let (id, result) = if let Some(entry) = state.entries.get_mut(&key) {
-            if entry.readers == 0 || entry.readers >= self.budget.per_key {
+            if (entry.readers == 0 && !entry.retained) || entry.readers >= self.budget.per_key {
                 return Err(DrcBusy);
             }
             entry.readers += 1;
@@ -185,6 +241,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: Clone + Send + Sync + 'static> Fl
                 Entry {
                     id,
                     readers: 1,
+                    retained: false,
                     result: tx,
                     task: Some(task),
                 },
@@ -257,5 +314,55 @@ mod tests {
         assert!(matches!(t.join(4, pending), Err(DrcCancelled)));
         drop((timed, successor, stopped));
         assert!(b.idle());
+    }
+}
+#[cfg(test)]
+mod holds {
+    use super::super::budget::fixture;
+    use super::*;
+    #[tokio::test]
+    async fn fill_owns_ready_after_every_reader_leaves() {
+        let budget = fixture();
+        let table = FlightTable::new(budget.clone(), Duration::from_secs(3));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut sub = table
+            .join_retained(1, || async move {
+                let handoff: Handoff<i32, i32> = Box::new(move |hold| {
+                    let _ = tx.send(hold);
+                });
+                Ok((7, Some(handoff)))
+            })
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        assert_eq!(sub.wait(end).await, Ok(7));
+        let hold = rx.await.unwrap();
+        drop(sub);
+        assert_eq!(table.readers(&1), 0);
+        assert_eq!(budget.waiters.used(), 0);
+        let mut late = table.join(1, || async { panic!() }).unwrap();
+        assert_eq!(late.wait(end).await, Ok(7));
+        drop((late, hold));
+        let mut fresh = table.join(1, || async { Ok(8) }).unwrap();
+        assert_eq!(fresh.wait(end).await, Ok(8));
+        drop(fresh);
+        table.shutdown().await;
+        assert!(budget.idle());
+    }
+    #[tokio::test]
+    async fn cancellation_before_handoff_skips_fill() {
+        let budget = fixture();
+        let table = FlightTable::new(budget.clone(), Duration::from_secs(1));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sub = table
+            .join_retained(1, || async move {
+                let h: Handoff<i32, i32> = Box::new(move |_| {
+                    let _ = tx.send(());
+                });
+                Ok((1, Some(h)))
+            })
+            .unwrap();
+        drop(sub);
+        table.shutdown().await;
+        assert!(rx.await.is_err() && budget.idle());
     }
 }
