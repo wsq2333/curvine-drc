@@ -22,6 +22,7 @@ use std::{
 };
 
 pub(super) struct Coordinator {
+    pub catalog: Catalog,
     pub index: Index,
     pub volume: Arc<VolumeGuard>,
     pub ledger: Ledger,
@@ -38,6 +39,7 @@ impl Coordinator {
             ledger: Ledger::new(limits)?,
             files: HashMap::new(),
             current: HashMap::new(),
+            catalog: Catalog::default(),
             healthy: Arc::new(AtomicBool::new(true)),
         })
     }
@@ -96,6 +98,88 @@ impl Coordinator {
     }
 }
 
+use super::{index::PAGES, page_store::Staged};
+use parking_lot::Mutex;
+pub(super) type Catalog = Arc<Mutex<HashMap<PageKey, Arc<Entry>>>>;
+pub(super) struct Entry {
+    pub record: Record,
+}
+impl Entry {
+    pub fn new(record: Record) -> Arc<Self> {
+        Arc::new(Self { record })
+    }
+}
+
+impl Coordinator {
+    /// The authorization check is the last action before entering Committing.
+    /// Revocation after that point is ordered behind this operation.
+    pub fn publish(
+        &mut self,
+        staged: Staged,
+        authorized: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
+        let mut r = staged.into_record();
+        self.ensure()?;
+        if self.current.get(&r.key) != Some(&r.id) || self.files.get(&r.id) != Some(&r) {
+            return Ok(false);
+        }
+        let key = r.key.encode_local_v1().ok_or_else(invalid)?;
+        require(!self.catalog.lock().contains_key(&r.key))?;
+        require(
+            self.index
+                .db
+                .get_cf(PAGES, &key)
+                .map_err(io::Error::other)?
+                .is_none(),
+        )?;
+        r.state = State::Live;
+        let raw = r.encode()?;
+        let mut batch = WriteBatch::new(&self.index.db);
+        batch
+            .put_cf(META, file_key(r.id), &raw)
+            .map_err(io::Error::other)?;
+        batch.put_cf(PAGES, key, &raw).map_err(io::Error::other)?;
+        if !authorized() {
+            return Ok(false);
+        }
+        self.persist(batch)?;
+        let mut map = self.catalog.lock();
+        self.ledger
+            .change(r.id, Stage::Writing, Some(Stage::Used))?;
+        self.files.insert(r.id, r.clone());
+        map.insert(r.key.clone(), Entry::new(r));
+        Ok(true)
+    }
+}
+#[cfg(test)]
+mod publication {
+    use super::super::record::specimen;
+    use super::*;
+    #[test]
+    fn publish_only_current_and_authorized() -> io::Result<()> {
+        for allow in [true, false] {
+            let (_tmp, mut c) = fixture();
+            let key = specimen(1).key;
+            let rec = c.begin(key.clone(), b"abc")?.unwrap();
+            let staged = c.volume.stage(rec.clone(), b"abc")?;
+            assert!(c.catalog.lock().is_empty());
+            assert_eq!(c.publish(staged, || allow)?, allow);
+            let live = c
+                .index
+                .db
+                .get_cf(PAGES, key.encode_local_v1().unwrap())
+                .unwrap();
+            assert_eq!(live.is_some(), allow);
+            if let Some(raw) = live {
+                assert_eq!(raw, c.index.db.get(file_key(rec.id)).unwrap().unwrap());
+                let visible = c.catalog.lock();
+                assert!(Record::decode(&raw)? == visible[&key].record);
+                assert_eq!(c.ledger.buckets[Stage::Used as usize].inodes, 1);
+            }
+        }
+        Ok(())
+    }
+}
 #[cfg(test)]
 pub(super) fn fixture() -> (tempfile::TempDir, Coordinator) {
     use super::{
