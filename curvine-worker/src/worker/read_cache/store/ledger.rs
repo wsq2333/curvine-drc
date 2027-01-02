@@ -98,6 +98,8 @@ impl Ledger {
         // Outstanding writes may not yet be reflected by the free-space sample.
         let pending = self.buckets[Stage::Reserved as usize]
             .add(self.buckets[Stage::Writing as usize])
+            // A timed-out writer can still allocate after retirement.
+            .and_then(|v| v.add(self.buckets[Stage::Deleting as usize]))
             .and_then(|v| v.add(charge))
             .and_then(|v| v.add(self.limits.margin));
         if id == 0
