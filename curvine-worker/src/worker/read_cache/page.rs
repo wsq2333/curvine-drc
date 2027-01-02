@@ -30,6 +30,9 @@ impl Get for PageSource {
 /// Implementations may only return verified, already charged pages.
 #[async_trait::async_trait]
 pub trait Visible: Send + Sync + 'static {
+    fn can_load(&self) -> bool {
+        true
+    }
     async fn lookup(&self, key: &PageKey, budget: Arc<Budget>) -> Result<Option<Bytes>, Failure>;
     fn offer(&self, _: &PageKey, _: &Bytes) -> Option<Handoff<PageKey, Bytes>> {
         None
@@ -84,6 +87,9 @@ impl Pages {
                     .then_some((bytes, None))
                     .ok_or(DrcInvalid);
             }
+            if !visible.can_load() {
+                return Err(DrcCancelled);
+            }
             let ticket = budget.page(size).ok_or(DrcBusy)?;
             let bytes = origin.get(&key).await.map_err(classify)?;
             let page = ticket.finish(bytes).ok_or(DrcInvalid)?;
@@ -128,6 +134,32 @@ mod tests {
         async fn lookup(&self, _: &PageKey, _: Arc<Budget>) -> Result<Option<Bytes>, Failure> {
             Ok(Some(self.0.clone()))
         }
+    }
+    #[tokio::test]
+    async fn offline_miss_cannot_start_origin() {
+        struct Offline;
+        #[async_trait::async_trait]
+        impl Visible for Offline {
+            fn can_load(&self) -> bool {
+                false
+            }
+            async fn lookup(&self, _: &PageKey, _: Arc<Budget>) -> Result<Option<Bytes>, Failure> {
+                Ok(None)
+            }
+        }
+        let b = fixture();
+        let origin = Arc::new(Origin::default());
+        let mut pages = Pages::new(origin.clone(), b.clone(), Duration::from_secs(2));
+        pages.visible = Arc::new(Offline);
+        let mut r = pages.read_or_join(key("\"v1\"")).unwrap();
+        assert_eq!(
+            r.wait(Instant::now() + Duration::from_secs(2)).await,
+            Err(DrcCancelled)
+        );
+        drop(r);
+        pages.shutdown().await;
+        assert_eq!(origin.0.load(Ordering::Relaxed), 0);
+        assert!(b.idle());
     }
     #[tokio::test]
     async fn recheck_after_registration_avoids_get() {

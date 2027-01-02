@@ -185,7 +185,11 @@ impl VolumeGuard {
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("partial");
 
+        #[cfg(feature = "drc-test-support")]
+        self.probe.check_io(1)?;
         file.write_all(data)?;
+        #[cfg(feature = "drc-test-support")]
+        self.probe.check_io(2)?;
         file.sync_all()?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("file_sync");

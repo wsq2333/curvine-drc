@@ -145,12 +145,19 @@ pub struct Probe {
     reader: parking_lot::Mutex<bool>,
     read_release: parking_lot::Condvar,
     pub deny_quota: std::sync::atomic::AtomicBool,
+    pub fail_io: std::sync::atomic::AtomicU8,
     pub deny_space: std::sync::atomic::AtomicBool,
     paused: parking_lot::Mutex<bool>,
     release: parking_lot::Condvar,
 }
 #[cfg(feature = "drc-test-support")]
 impl Probe {
+    fn check_io(&self, stage: u8) -> io::Result<()> {
+        if self.fail_io.load(std::sync::atomic::Ordering::Acquire) == stage {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(())
+    }
     pub fn pause_read(&self) {
         *self.reader.lock() = true;
     }

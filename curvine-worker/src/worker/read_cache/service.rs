@@ -50,6 +50,11 @@ pub struct Partition {
 pub struct Faults {
     pub cut: AtomicBool,
     pub pause: AtomicBool,
+    pub pause_stop: AtomicBool,
+    pub pause_wait: AtomicBool,
+    pub pause_dispatch: AtomicBool,
+    pub stopped: tokio::sync::Notify,
+    pub drain: tokio::sync::Notify,
     pub paused: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
 }
@@ -69,6 +74,8 @@ pub struct Service {
 
 pub struct PageReply {
     pub data: bytes::Bytes,
+    pub(super) target: DrcTarget,
+    pub(super) scope: DrcScope,
     _hold: Subscription<PageKey, bytes::Bytes>,
 }
 
@@ -232,6 +239,24 @@ impl Service {
         if !self.active() {
             return Err(DrcCancelled);
         }
+        self.delivery(peer, t, scope)
+    }
+
+    // Storage health gates admission only. A real shutdown closes accepting
+    // before it clears live, so both lifecycle flags must still be checked.
+    pub(super) fn delivery(
+        &self,
+        peer: &Peer,
+        t: &DrcTarget,
+        scope: &DrcScope,
+    ) -> Result<(&Partition, Instant), Failure> {
+        if !self.live.load(Ordering::Acquire) {
+            return Err(DrcCancelled);
+        }
+        #[cfg(target_os = "linux")]
+        if self.storage.as_ref().is_some_and(|s| !s.accepting()) {
+            return Err(DrcCancelled);
+        }
         if !valid_target(t) {
             return Err(DrcInvalid);
         }
@@ -313,11 +338,20 @@ impl Service {
         }
         let mut hold = p.pages.read_or_join(key)?;
         let result = hold.wait(deadline).await;
-        self.authorize(peer, t, scope)?;
+        #[cfg(feature = "drc-test-support")]
+        if result.is_ok() && self.faults.pause_wait.swap(false, Ordering::AcqRel) {
+            self.faults.paused.notify_one();
+            tokio::time::timeout_at(deadline, self.faults.resume.notified())
+                .await
+                .map_err(|_| DrcDeadline)?;
+        }
+        self.delivery(peer, t, scope)?;
         if Instant::now() >= deadline {
             return Err(DrcDeadline);
         }
         Ok(PageReply {
+            target: t.clone(),
+            scope: scope.clone(),
             data: result?,
             _hold: hold,
         })
@@ -327,6 +361,11 @@ impl Service {
         #[cfg(target_os = "linux")]
         if let Some(s) = &self.storage {
             s.stop();
+            #[cfg(feature = "drc-test-support")]
+            if self.faults.pause_stop.swap(false, Ordering::AcqRel) {
+                self.faults.stopped.notify_one();
+                self.faults.drain.notified().await;
+            }
         }
         self.live.store(false, Ordering::Release);
         self.stop.send_replace(true);
@@ -424,7 +463,13 @@ pub(super) mod tests {
             s.authorize(&Peer::Reader("x".into()), &t, &scope),
             Err(DrcDenied)
         ));
+        assert!(s.delivery(&peer, &t, &scope).is_ok());
+        assert!(matches!(
+            s.delivery(&Peer::Reader("x".into()), &t, &scope),
+            Err(DrcDenied)
+        ));
         t.epoch = Some(2);
+        assert!(matches!(s.delivery(&peer, &t, &scope), Err(DrcStaleView)));
         assert!(matches!(s.authorize(&peer, &t, &scope), Err(DrcStaleView)));
         t = target();
         scope.relative = Some("../outside".into());
@@ -452,7 +497,15 @@ pub(super) mod tests {
             s.authorize(&peer, &t, &b.scope("key").unwrap()),
             Err(DrcDenied)
         ));
+        assert!(matches!(
+            s.delivery(&peer, &t, &b.scope("key").unwrap()),
+            Err(DrcDenied)
+        ));
         s.shutdown().await;
+        assert!(matches!(
+            s.delivery(&peer, &t, &b.scope("key").unwrap()),
+            Err(DrcCancelled)
+        ));
         assert!(s.budget().idle());
     }
 }

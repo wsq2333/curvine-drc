@@ -442,3 +442,69 @@ async fn failed_fill_stays_in_the_demand_denominator() {
     }
     r.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_reply_survives_storage_failure() {
+    use std::sync::atomic::Ordering::Release;
+    for point in 1..=3 {
+        let tmp = scratch();
+        let rig = rig_on(&tmp, Origin::start().await, false, false).await;
+        let svc = &rig.nodes[0].svc;
+        let probe = svc.probe().unwrap();
+        let mut reader = rig.open("whole").await;
+        match point {
+            1 => &svc.faults.pause_wait,
+            2 => &svc.faults.pause_dispatch,
+            _ => &svc.faults.pause,
+        }
+        .store(true, Release);
+        probe.fail_io.store(point, Release);
+        let read = tokio::spawn(async move {
+            let bytes = reader.read(9, deadline()).await.unwrap();
+            assert!(bytes.as_slice().iter().copied().eq((0..9).map(byte)));
+            reader.complete();
+        });
+        timeout_at(deadline(), svc.faults.paused.notified())
+            .await
+            .unwrap();
+        until(|| !svc.active()).await;
+        svc.faults.resume.notify_one();
+        read.await.unwrap();
+        assert_eq!(probe.publications.load(Acquire), 0);
+        assert!(
+            PageReader::open_pinned(rig.router.clone(), "other", true, deadline())
+                .await
+                .is_err()
+        );
+        assert_eq!(rig.origin.seen.lock().unwrap().ranges.len(), 1);
+        rig.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_during_verified_delivery() {
+    use std::sync::atomic::Ordering::Release;
+    let tmp = scratch();
+    let rig = rig_on(&tmp, Origin::start().await, false, false).await;
+    let svc = &rig.nodes[0].svc;
+    let mut reader = rig.open("whole").await;
+    svc.faults.pause.store(true, Release);
+    svc.faults.pause_stop.store(true, Release);
+    let read = tokio::spawn(async move { reader.read(9, deadline()).await.is_err() });
+    timeout_at(deadline(), svc.faults.paused.notified())
+        .await
+        .unwrap();
+    let service = svc.clone();
+    let stop = tokio::spawn(async move {
+        service.shutdown().await;
+    });
+    timeout_at(deadline(), svc.faults.stopped.notified())
+        .await
+        .unwrap();
+    svc.faults.resume.notify_one();
+    let rejected = timeout_at(deadline(), read).await;
+    svc.faults.drain.notify_one();
+    stop.await.unwrap();
+    assert!(rejected.unwrap().unwrap());
+    rig.close().await;
+}

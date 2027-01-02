@@ -215,13 +215,14 @@ impl Coordinator {
             super::crash::checkpoint("publish_submit", &self.healthy)?;
             batch
                 .commit()
+                .map_err(io::Error::other)
                 .and_then(|_| {
                     super::crash::cut("batch");
-                    self.index.db.flush_wal(true)
+                    self.volume.probe.check_io(3)?;
+                    self.index.db.flush_wal(true).map_err(io::Error::other)
                 })
-                .map_err(|e| {
+                .inspect_err(|_| {
                     self.healthy.store(false, Ordering::Release);
-                    io::Error::other(e)
                 })?;
             #[cfg(test)]
             super::crash::checkpoint("publish_ack", &self.healthy)?;

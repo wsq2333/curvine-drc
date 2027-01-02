@@ -83,12 +83,18 @@ impl Service {
                 let mut response = DrcReadPageResponse::default();
                 match self.handle_page(peer, t, p, end).await {
                     Ok(page) => {
-                        let scope = p
-                            .object
-                            .as_ref()
-                            .and_then(|o| o.scope.as_ref())
-                            .ok_or_else(invalid)?;
-                        let (_, expires) = self.authorize(peer, t, scope).map_err(|_| invalid())?;
+                        #[cfg(feature = "drc-test-support")]
+                        if self
+                            .faults
+                            .pause_dispatch
+                            .swap(false, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            self.faults.paused.notify_one();
+                            timeout_at(end, self.faults.resume.notified()).await?;
+                        }
+                        let (_, expires) = self
+                            .delivery(peer, &page.target, &page.scope)
+                            .map_err(|_| invalid())?;
                         until = end.min(expires);
                         hold = Some(page);
                     }
@@ -164,7 +170,7 @@ impl Service {
                 _=frame.disconnected()=>return Ok(()),
                 result=timeout_at(limit,self.dispatch(&peer,&request,limit))=>result??,
             };
-            if !self.active() || Instant::now() >= response.until {
+            if Instant::now() >= response.until {
                 return Err(invalid());
             }
             #[cfg(feature = "drc-test-support")]
@@ -174,7 +180,23 @@ impl Service {
                     self.faults.paused.notify_one();
                     timeout_at(response.until, self.faults.resume.notified()).await?;
                 }
-                if self.faults.cut.swap(false, Ordering::AcqRel) {
+            }
+            if let Some(page) = &response._page {
+                self.delivery(&peer, &page.target, &page.scope)
+                    .map_err(|_| invalid())?;
+            } else if !self.active() {
+                return Err(invalid());
+            }
+            if !frame.valid() || Instant::now() >= response.until {
+                return Err(invalid());
+            }
+            #[cfg(feature = "drc-test-support")]
+            if response._page.is_some() {
+                if self
+                    .faults
+                    .cut
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
                     let n = curvine_rpc::message::PROTOCOL_USIZE
                         + response.message.header_len()
                         + response.message.data_len() / 2;

@@ -104,6 +104,9 @@ impl Storage {
     pub(crate) fn probe(&self) -> Option<Arc<super::Probe>> {
         Some(self.volume.upgrade()?.probe.clone())
     }
+    pub fn accepting(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+    }
     pub fn ready(&self) -> bool {
         self.healthy.load(Ordering::Acquire) && self.accepting.load(Ordering::Acquire)
     }
@@ -129,6 +132,9 @@ impl Drop for Storage {
 
 #[async_trait::async_trait]
 impl Visible for Storage {
+    fn can_load(&self) -> bool {
+        self.ready()
+    }
     async fn lookup(&self, key: &PageKey, budget: Arc<Budget>) -> Result<Option<Bytes>, Failure> {
         if !self.ready() {
             return Err(DrcCancelled);
@@ -155,7 +161,7 @@ impl Visible for Storage {
             })
             .ok_or(DrcBusy)?;
         let value = job.await.map_err(|_| DrcCancelled)??;
-        if !self.ready() {
+        if !self.accepting() || (!self.ready() && !matches!(value, Lookup::Hit(_))) {
             return Err(DrcCancelled);
         }
         Ok(match value {
