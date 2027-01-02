@@ -22,4 +22,6 @@ fn seal(mut b: Vec<u8>) -> Vec<u8> {
     b.extend(crc32c::crc32c(&b).to_be_bytes());
     b
 }
+mod index;
+mod record;
 mod volume;

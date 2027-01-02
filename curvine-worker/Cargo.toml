@@ -17,6 +17,7 @@ drc-test-support = [
     "curvine-unified-fs/distributed-read-cache",
 ]
 distributed-read-cache = [
+    "dep:curvine-rocksdb",
     "dep:crc32c",
     "dep:libc",
     "curvine-rpc/distributed-read-cache",
@@ -42,6 +43,7 @@ fault-injection = [
 ]
 
 [dependencies]
+curvine-rocksdb = { workspace = true, optional = true }
 crc32c = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 curvine-unified-fs = { workspace = true, optional = true }

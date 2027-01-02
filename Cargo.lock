@@ -3214,6 +3214,7 @@ dependencies = [
  "curvine-model",
  "curvine-net",
  "curvine-proto",
+ "curvine-rocksdb",
  "curvine-rpc",
  "curvine-runtime",
  "curvine-storage-local",
