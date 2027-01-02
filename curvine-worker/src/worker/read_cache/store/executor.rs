@@ -203,6 +203,7 @@ impl Driver {
                     let result = match result {
                         Ok(Completion::Prepared(p)) => {
                             if current.hold.is_some() && (self.allowed)(&p.record.key) {
+                                self.c.bind(&p)?;
                                 let volume = self.c.volume.clone();
                                 if let Some(done) = self
                                     .writers
@@ -281,7 +282,7 @@ impl Driver {
             }
             if let Some(r) = self.c.files.keys().find_map(|id| self.c.reclaimable(*id)) {
                 let volume = self.c.volume.clone();
-                let id = r.id;
+                let id = r.record.id;
                 if let Some(done) = self.garbage.sender.run(move || volume.remove(&r)) {
                     self.c.physical.insert(id);
                     self.removing = Some(Removing { id, done });
@@ -407,7 +408,7 @@ mod tests {
         assert!(driver.c.reclaimable(id).is_none());
         assert_eq!(usage.used(), 3);
         let b = driver.c.begin(key.clone(), b"abc")?.unwrap();
-        let next = driver.c.volume.stage(b.clone(), b"abc")?;
+        let next = driver.c.stage(b.clone(), b"abc")?;
         assert!(driver.c.publish(next, || true)?);
         assert_eq!(driver.c.ledger.total().inodes, 2);
         go.send(()).unwrap();

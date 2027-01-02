@@ -6,7 +6,7 @@ use super::{
     index::{file_key, Index, META, SEQ},
     invalid,
     ledger::{Ledger, Quota, Stage},
-    record::{Record, State},
+    record::{Owner, Record, State},
     require, seal,
     volume::VolumeGuard,
 };
@@ -29,6 +29,7 @@ pub(super) struct Coordinator {
     pub index: Index,
     pub volume: Arc<VolumeGuard>,
     pub ledger: Ledger,
+    pub owners: HashMap<u64, Owner>,
     pub files: HashMap<u64, Record>,
     pub current: HashMap<PageKey, u64>,
     pub healthy: Arc<AtomicBool>,
@@ -40,6 +41,7 @@ impl Coordinator {
             index,
             volume,
             ledger: Ledger::new(limits)?,
+            owners: HashMap::new(),
             files: HashMap::new(),
             current: HashMap::new(),
             catalog: Catalog::default(),
@@ -119,13 +121,15 @@ use parking_lot::Mutex;
 pub(super) type Catalog = Arc<Mutex<HashMap<PageKey, Arc<Entry>>>>;
 pub(super) struct Entry {
     pub record: Record,
+    pub owner: Owner,
     pub blocked: AtomicBool,
     pub recent: AtomicBool,
 }
 impl Entry {
-    pub fn new(record: Record) -> Arc<Self> {
+    pub fn new(record: Record, owner: Owner) -> Arc<Self> {
         Arc::new(Self {
             record,
+            owner,
             blocked: AtomicBool::new(false),
             recent: AtomicBool::new(true),
         })
@@ -133,6 +137,34 @@ impl Entry {
 }
 
 impl Coordinator {
+    pub fn bind(&mut self, p: &super::page_store::Prepared) -> io::Result<()> {
+        let r = &p.record;
+        require(
+            r.state == State::Writing
+                && self.current.get(&r.key) == Some(&r.id)
+                && self.files.get(&r.id) == Some(r)
+                && !self.owners.contains_key(&r.id),
+        )?;
+        let mut batch = WriteBatch::new(&self.index.db);
+        batch
+            .put_cf(META, super::index::owner_key(r.id), p.owner.encode()?)
+            .map_err(io::Error::other)?;
+        #[cfg(all(test, feature = "drc-test-support"))]
+        super::crash::checkpoint("bind_submit", &self.healthy)?;
+        self.persist(batch)?;
+        #[cfg(all(test, feature = "drc-test-support"))]
+        super::crash::checkpoint("bind_ack", &self.healthy)?;
+        self.owners.insert(r.id, p.owner);
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "drc-test-support"))]
+    pub fn stage(&mut self, r: Record, data: &[u8]) -> io::Result<Staged> {
+        let p = self.volume.prepare(r, data)?;
+        self.bind(&p)?;
+        self.volume.assign(p)
+    }
+
     /// The authorization check is the last action before entering Committing.
     /// Revocation after that point is ordered behind this operation.
     pub fn publish(
@@ -153,6 +185,12 @@ impl Coordinator {
                 .get_cf(PAGES, &key)
                 .map_err(io::Error::other)?
                 .is_none(),
+        )?;
+        let owner = *self.owners.get(&r.id).ok_or_else(invalid)?;
+        require(
+            self.volume
+                .evidence(&r, Some(owner))?
+                .is_some_and(|e| !e.temp && e.complete),
         )?;
         r.state = State::Live;
         let raw = r.encode()?;
@@ -190,7 +228,7 @@ impl Coordinator {
             .change(r.id, Stage::Writing, Some(Stage::Used))?;
         self.files.insert(r.id, r.clone());
         self.clock.track(r.id);
-        map.insert(r.key.clone(), Entry::new(r));
+        map.insert(r.key.clone(), Entry::new(r, owner));
         drop(map);
         #[cfg(feature = "drc-test-support")]
         {
@@ -264,11 +302,11 @@ mod retirement {
         let (_tmp, mut c) = fixture();
         let key = specimen(1).key;
         let a = c.begin(key.clone(), b"abc")?.unwrap();
-        let old = c.volume.stage(a.clone(), b"abc")?;
+        let old = c.stage(a.clone(), b"abc")?;
         assert!(c.retire(a.id)?);
         let b = c.begin(key.clone(), b"abc")?.unwrap();
         assert!(b.id > a.id);
-        let staged = c.volume.stage(b.clone(), b"abc")?;
+        let staged = c.stage(b.clone(), b"abc")?;
         assert!(c.publish(staged, || true)?);
         assert!(!c.publish(old, || true)?);
         assert!(!c.retire(a.id)?);
@@ -292,7 +330,7 @@ mod publication {
             let (_tmp, mut c) = fixture();
             let key = specimen(1).key;
             let rec = c.begin(key.clone(), b"abc")?.unwrap();
-            let staged = c.volume.stage(rec.clone(), b"abc")?;
+            let staged = c.stage(rec.clone(), b"abc")?;
             assert!(c.catalog.lock().is_empty());
             assert_eq!(c.publish(staged, || allow)?, allow);
             let live = c

@@ -115,7 +115,7 @@ mod tests {
         let (_tmp, mut c) = fixture();
         c.ledger.limits.pages.inodes = 1;
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let stage = c.volume.stage(r.clone(), b"abc")?;
+        let stage = c.stage(r.clone(), b"abc")?;
         c.publish(stage, || true)?;
         let pin = Pin::acquire(&c.catalog, &r.key).unwrap();
         assert_eq!(c.sweep(1)?, 0);

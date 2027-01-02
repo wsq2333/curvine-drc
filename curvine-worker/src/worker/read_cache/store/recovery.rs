@@ -5,7 +5,7 @@
 use super::{
     index::{file_key, Index, HEAD, META, PAGES, SEQ},
     invalid,
-    record::{Record, State},
+    record::{Owner, Record, State},
     require,
     volume::VolumeGuard,
 };
@@ -17,6 +17,7 @@ use std::{
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Plan {
+    pub owners: HashMap<u64, Owner>,
     pub files: HashMap<u64, Record>,
     pub retire: HashSet<u64>,
 }
@@ -32,11 +33,24 @@ impl Index {
         let mut plan = Plan::default();
         let mut names = HashMap::new();
         let mut current = HashSet::new();
+        let mut entities = HashSet::new();
         let mut volume_rows = 0;
         for pair in self.db.bulk_scan(META).map_err(io::Error::other)? {
             let (k, v) = pair.map_err(io::Error::other)?;
             if k.as_ref() == HEAD || k.as_ref() == SEQ {
                 volume_rows += 1;
+                continue;
+            }
+            if k.first() == Some(&b'o') {
+                require(plan.owners.len() < bound)?;
+                let owner = Owner::decode(&v)?;
+                require(
+                    k.as_ref() == super::index::owner_key(owner.id)
+                        && owner.volume == g.spec.id
+                        && owner.device == g.spec.device
+                        && entities.insert((owner.inode, owner.seconds, owner.nanos))
+                        && plan.owners.insert(owner.id, owner).is_none(),
+                )?;
                 continue;
             }
             require(plan.files.len() < bound)?;
@@ -57,7 +71,7 @@ impl Index {
             }
             require(plan.files.insert(r.id, r).is_none())?;
         }
-        require(volume_rows == 2)?;
+        require(volume_rows == 2 && plan.owners.keys().all(|id| plan.files.contains_key(id)))?;
         let mut published = HashSet::new();
         for pair in self.db.bulk_scan(PAGES).map_err(io::Error::other)? {
             let (key, value) = pair.map_err(io::Error::other)?;
@@ -79,21 +93,18 @@ impl Index {
             require(seen.insert(id))?;
             g.check_entry(&e.path(), false)?;
             let r = plan.files.get(&id).ok_or_else(invalid)?;
+            let owner = *plan.owners.get(&id).ok_or_else(invalid)?;
             if r.state == State::Live {
                 require(!temp)?;
-                if let Err(e) = g.verify(r, false) {
-                    if !matches!(
-                        e.kind(),
-                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                    ) {
-                        return Err(e);
-                    }
+                if g.verify(r, owner)?.is_none() {
                     plan.retire.insert(id);
                 }
+            } else {
+                require(g.evidence(r, Some(owner))?.is_some_and(|e| e.temp == temp))?;
             }
         }
         for r in plan.files.values().filter(|r| r.state == State::Live) {
-            require(published.contains(&r.id))?;
+            require(published.contains(&r.id) && plan.owners.contains_key(&r.id))?;
             if !seen.contains(&r.id) {
                 plan.retire.insert(r.id);
             }
@@ -138,6 +149,7 @@ impl Coordinator {
         };
         let mut c = Self::empty(index, volume, limits)?;
         c.files = plan.files;
+        c.owners = plan.owners;
         for r in c.files.values() {
             let stage = match r.state {
                 State::Writing => Stage::Writing,
@@ -167,6 +179,7 @@ impl Coordinator {
         require(
             verified.retire.is_empty()
                 && verified.files == c.files
+                && verified.owners == c.owners
                 && c.ledger.total().fits(limits.pages)
                 && c.files.len() <= limits.entries,
         )?;
@@ -174,7 +187,10 @@ impl Coordinator {
             let mut view = c.catalog.lock();
             for r in c.files.values() {
                 c.clock.track(r.id);
-                require(view.insert(r.key.clone(), Entry::new(r.clone())).is_none())?;
+                require(
+                    view.insert(r.key.clone(), Entry::new(r.clone(), c.owners[&r.id]))
+                        .is_none(),
+                )?;
             }
         }
         Ok(c)
@@ -201,7 +217,7 @@ mod replay {
             let mut c = Coordinator::recover(s.clone(), Mode::InitEmpty, quota(), 64, |_| true)?;
             let r = c.begin(specimen(1).key, b"abc")?.unwrap();
             if phase > 0 {
-                let staged = c.volume.stage(r.clone(), b"abc")?;
+                let staged = c.stage(r.clone(), b"abc")?;
                 if phase > 1 {
                     c.publish(staged, || true)?;
                 }
@@ -232,7 +248,7 @@ mod replay {
         let (_tmp, s) = fixture();
         let mut c = Coordinator::recover(s.clone(), Mode::InitEmpty, quota(), 64, |_| true)?;
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let staged = c.volume.stage(r, b"abc")?;
+        let staged = c.stage(r, b"abc")?;
         c.publish(staged, || true)?;
         drop(c);
         let mut small = quota();
@@ -250,7 +266,7 @@ mod tests {
     fn inspect_before_repair() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let staged = c.volume.stage(r.clone(), b"abc")?;
+        let staged = c.stage(r.clone(), b"abc")?;
         let scan =
             |c: &super::super::coordinator::Coordinator| c.index.inspect(&c.volume, 32, &|_| true);
         let p = scan(&c)?;
@@ -271,10 +287,101 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn unsafe_names_never_authorize_deletion() -> io::Result<()> {
+        for case in [
+            "unbound",
+            "collision",
+            "replaced",
+            "future",
+            "dual",
+            "retiring",
+            "missing_owner",
+            "wrong_key",
+            "orphan",
+        ] {
+            let (_tmp, mut c) = fixture();
+            let s = c.volume.spec.clone();
+            let q = c.ledger.limits;
+            let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+            let tmp = c.volume.pages.join(r.name(true));
+            let dst = c.volume.pages.join(r.name(false));
+            let mut path = dst.clone();
+            match case {
+                "unbound" | "collision" => {
+                    std::fs::write(&tmp, b"foreign")?;
+                    if case == "collision" {
+                        assert!(c.stage(r.clone(), b"abc").is_err());
+                    }
+                    path = tmp.clone();
+                }
+                _ => {
+                    let st = c.stage(r.clone(), b"abc")?;
+                    c.publish(st, || true)?;
+                    match case {
+                        "replaced" => {
+                            let original = std::fs::File::open(&dst)?;
+                            let bytes = std::fs::read(&dst)?;
+                            std::fs::remove_file(&dst)?;
+                            std::fs::write(&dst, bytes)?;
+                            drop(original);
+                        }
+                        "dual" => {
+                            std::fs::write(&tmp, b"extra")?;
+                        }
+                        "wrong_key" => {
+                            let mut bytes = std::fs::read(&dst)?;
+                            bytes[38] ^= 1;
+                            std::fs::write(&dst, bytes)?;
+                        }
+                        "missing_owner" => {
+                            c.index
+                                .db
+                                .delete_cf(META, super::super::index::owner_key(r.id))
+                                .unwrap();
+                        }
+                        "orphan" => {
+                            let mut owner = c.owners[&r.id];
+                            owner.id += 1;
+                            owner.inode += 1;
+                            let mut w = curvine_rocksdb::WriteBatch::new(&c.index.db);
+                            w.put_cf(
+                                META,
+                                super::super::index::owner_key(owner.id),
+                                owner.encode()?,
+                            )
+                            .unwrap();
+                            c.persist(w)?;
+                        }
+                        _ => {
+                            std::fs::write(&dst, b"DRCP\x02")?;
+                            if case == "retiring" {
+                                c.retire(r.id)?;
+                                assert!(c.volume.remove(&c.reclaimable(r.id).unwrap()).is_err());
+                            }
+                        }
+                    }
+                }
+            }
+            let before = std::fs::read(&path)?;
+            drop(c);
+            for _ in 0..2 {
+                assert!(
+                    Coordinator::recover(s.clone(), Mode::OpenExisting, q, 64, |_| true).is_err(),
+                    "{case}"
+                );
+                assert_eq!(std::fs::read(&path)?, before);
+                if case == "dual" {
+                    assert_eq!(std::fs::read(&tmp)?, b"extra");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn unpaired_row_is_quarantined() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let stage = c.volume.stage(r.clone(), b"abc")?;
+        let stage = c.stage(r.clone(), b"abc")?;
         c.publish(stage, || true)?;
         c.index
             .db

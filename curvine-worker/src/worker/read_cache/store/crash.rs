@@ -54,7 +54,7 @@ fn key(name: &str) -> PageKey {
 fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
     let r = c.begin(key(name), b"abc")?.ok_or_else(super::invalid)?;
     let id = r.id;
-    let staged = c.volume.stage(r, b"abc")?;
+    let staged = c.stage(r, b"abc")?;
     require(c.publish(staged, || true)?)?;
     cut("visible");
     Ok(id)
@@ -110,7 +110,7 @@ pub fn inspect(root: &Path) -> io::Result<bool> {
     }
     require(allocated == c.ledger.total().bytes)?;
     for entry in catalog.values() {
-        require(c.volume.verify(&entry.record, false)? == b"abc")?;
+        require(c.volume.verify(&entry.record, entry.owner)?.as_deref() == Some(&b"abc"[..]))?;
     }
     Ok(target)
 }
@@ -132,6 +132,8 @@ fn failed_submission_and_lost_confirmation() -> io::Result<()> {
     let cases = [
         "intent_submit",
         "intent_ack",
+        "bind_submit",
+        "bind_ack",
         "publish_submit",
         "publish_ack",
     ];
@@ -143,9 +145,11 @@ fn failed_submission_and_lost_confirmation() -> io::Result<()> {
         FAULT.set(Some(step));
         let intent = c.begin(k.clone(), b"abc");
         let publishing = step.starts_with("publish");
-        if publishing {
+        if step.starts_with("bind") {
+            assert!(c.stage(intent?.unwrap(), b"abc").is_err());
+        } else if publishing {
             let record = intent?.unwrap();
-            let staged = c.volume.stage(record, b"abc")?;
+            let staged = c.stage(record, b"abc")?;
             assert!(c.publish(staged, || true).is_err());
         } else {
             assert!(intent.is_err());

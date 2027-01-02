@@ -3,7 +3,7 @@
 
 use super::{
     invalid,
-    record::{Record, State},
+    record::{Owner, Record, State},
     require,
     volume::VolumeGuard,
 };
@@ -17,7 +17,14 @@ use std::{
     },
 };
 
+pub(super) struct Evidence {
+    pub file: File,
+    pub temp: bool,
+    pub complete: bool,
+}
+
 pub(super) struct Prepared {
+    pub owner: Owner,
     file: File,
     pub record: Record,
 }
@@ -42,7 +49,6 @@ fn header(g: &VolumeGuard, r: &Record) -> io::Result<Vec<u8>> {
 }
 
 /// Only classify truncation after proving ownership independently.
-#[cfg(test)]
 fn known_header(actual: &[u8], expected: &[u8]) -> io::Result<bool> {
     if actual.starts_with(b"DRCP") && actual.len() >= 5 {
         require(actual[4] == 1)?;
@@ -72,12 +78,49 @@ fn rename_new(dir: &File, a: &CString, b: &CString) -> io::Result<()> {
 }
 
 impl VolumeGuard {
-    pub fn verify(&self, r: &Record, temp: bool) -> io::Result<Vec<u8>> {
-        self.check()?;
-        self.check_entry(&self.pages, true)?;
-        let path = self.pages.join(r.name(temp));
-        let file = self.checked_file(&path)?;
-        self.read_back(r, &file, 1)
+    /// A missing file or damage to a known payload can be repaired. Foreign
+    /// identity, conflicting names and unknown formats must stop the volume.
+    pub fn evidence(&self, r: &Record, owner: Option<Owner>) -> io::Result<Option<Evidence>> {
+        self.page_dir()?;
+        let mut found = None;
+        for temp in [true, false] {
+            let path = self.pages.join(r.name(temp));
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(m) => require(m.is_file() && m.nlink() == 1)?,
+            }
+            require(found.is_none() && (!temp || r.state != State::Live))?;
+            let mut file = self.checked_file(&path)?;
+            require(Some(self.owner(&file, r.id, 1)?) == owner)?;
+            let expected = header(self, r)?;
+            let m = file.metadata()?;
+            let mut actual = vec![0; m.len().min(expected.len() as u64) as usize];
+            file.read_exact(&mut actual)?;
+            let complete = known_header(&actual, &expected)?
+                && m.len() == r.file_size()?
+                && m.blocks().checked_mul(512) == Some(r.charge);
+            found = Some(Evidence {
+                file,
+                temp,
+                complete,
+            });
+        }
+        self.page_dir()?;
+        Ok(found)
+    }
+
+    pub fn verify(&self, r: &Record, owner: Owner) -> io::Result<Option<Vec<u8>>> {
+        let Some(mut e) = self.evidence(r, Some(owner))? else {
+            return Ok(None);
+        };
+        if !e.complete {
+            return Ok(None);
+        }
+        let mut data = vec![0; r.len()];
+        e.file.read_exact(&mut data)?;
+        self.page_dir()?;
+        Ok((e.file.read(&mut [0])? == 0 && crc32c::crc32c(&data) == r.crc).then_some(data))
     }
 
     fn read_back(&self, r: &Record, mut file: &File, links: u64) -> io::Result<Vec<u8>> {
@@ -100,14 +143,9 @@ impl VolumeGuard {
         Ok(data)
     }
 
-    #[cfg(any(test, feature = "drc-test-support"))]
-    pub fn stage(&self, r: Record, data: &[u8]) -> io::Result<Staged> {
-        self.assign(self.prepare(r, data)?)
-    }
-
     pub fn prepare(&self, r: Record, data: &[u8]) -> io::Result<Prepared> {
         self.check()?;
-        self.check_entry(&self.pages, true)?;
+        self.page_dir()?;
         require(
             r.state == State::Writing
                 && data.len() == r.len()
@@ -154,14 +192,22 @@ impl VolumeGuard {
 
         file.rewind()?;
         require(self.read_back(&r, &file, 0)? == data)?;
-        Ok(Prepared { record: r, file })
+        let owner = self.owner(&file, r.id, 0)?;
+        Ok(Prepared {
+            record: r,
+            file,
+            owner,
+        })
     }
 
     pub fn assign(&self, prepared: Prepared) -> io::Result<Staged> {
-        let Prepared { file, record: r } = prepared;
-        self.check()?;
-        self.check_entry(&self.pages, true)?;
-        let dir = File::open(&self.pages)?;
+        let Prepared {
+            file,
+            record: r,
+            owner,
+        } = prepared;
+        let dir = self.page_dir()?;
+        require(self.owner(&file, r.id, 0)? == owner)?;
         let source =
             CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| invalid())?;
         let tmp = CString::new(r.name(true)).map_err(|_| invalid())?;
@@ -181,8 +227,8 @@ impl VolumeGuard {
             return Err(io::Error::last_os_error());
         }
         let named = self.checked_file(&self.pages.join(r.name(true)))?;
-        require(named.metadata()?.ino() == file.metadata()?.ino())?;
-        rename_new(&dir, &tmp, &dst)?;
+        require(self.owner(&named, r.id, 1)? == owner)?;
+        rename_new(dir, &tmp, &dst)?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("renamed");
 
@@ -222,6 +268,7 @@ mod tests {
         let p = c.volume.prepare(r.clone(), b"abc")?;
         assert_eq!(p.file.metadata()?.nlink(), 0);
         assert_eq!(c.volume.pages.read_dir()?.count(), 0);
+        c.bind(&p)?;
         let sentinel = c.volume.pages.join(r.name(true));
         std::fs::write(&sentinel, b"other")?;
         assert_eq!(
@@ -236,11 +283,11 @@ mod tests {
     fn staged_is_not_published() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let staged = c.volume.stage(r.clone(), b"abc")?;
+        let staged = c.stage(r.clone(), b"abc")?;
         assert!(staged.into_record() == r);
-        assert_eq!(c.volume.verify(&r, false)?, b"abc");
-        assert!(c.volume.stage(r.clone(), b"abc").is_err());
-        assert_eq!(c.volume.verify(&r, false)?, b"abc");
+        assert_eq!(c.volume.verify(&r, c.owners[&r.id])?.unwrap(), b"abc");
+        assert!(c.stage(r.clone(), b"abc").is_err());
+        assert_eq!(c.volume.verify(&r, c.owners[&r.id])?.unwrap(), b"abc");
         assert!(c
             .index
             .db
@@ -253,10 +300,10 @@ mod tests {
     fn corrupted_staging_is_never_renamed() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        assert!(c.volume.stage(r.clone(), b"bad").is_err());
+        assert!(c.stage(r.clone(), b"bad").is_err());
         assert!(!c.volume.pages.join(r.name(false)).exists());
         std::fs::write(c.volume.pages.join(r.name(true)), b"x")?;
-        assert!(c.volume.verify(&r, true).is_err());
+        assert!(c.volume.evidence(&r, None).is_err());
         Ok(())
     }
 }

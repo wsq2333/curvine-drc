@@ -38,6 +38,7 @@ pub struct VolumeGuard {
     pub(super) root: File,
     pub pages: PathBuf,
     mount: u64,
+    pages_dir: Option<File>,
 }
 
 // Release the advisory lock on the last guard, even when another thread
@@ -109,7 +110,8 @@ impl VolumeGuard {
             )?;
         }
         root.try_lock().map_err(io::Error::other)?;
-        let guard = Self {
+        let mut guard = Self {
+            pages_dir: None,
             #[cfg(feature = "drc-test-support")]
             probe: Default::default(),
             pages: p.join("pages"),
@@ -142,6 +144,8 @@ impl VolumeGuard {
                 guard.validate_layout()?;
             }
         }
+        guard.pages_dir = Some(directory(&guard.pages)?);
+        guard.page_dir()?;
         Ok(guard)
     }
     pub fn check(&self) -> io::Result<()> {
@@ -171,6 +175,17 @@ impl VolumeGuard {
             .open(p)?;
         require(handle.metadata()?.dev() == self.spec.device && mount_id(&handle)? == self.mount)
     }
+    pub fn page_dir(&self) -> io::Result<&File> {
+        self.check()?;
+        let pinned = self.pages_dir.as_ref().ok_or_else(invalid)?;
+        let current = directory(&self.pages)?;
+        require(
+            current.metadata()?.ino() == pinned.metadata()?.ino()
+                && mount_id(&current)? == self.mount
+                && mount_id(pinned)? == self.mount,
+        )?;
+        Ok(pinned)
+    }
     pub fn checked_file(&self, path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
@@ -187,7 +202,6 @@ impl VolumeGuard {
         Ok(file)
     }
 
-    #[cfg(test)]
     pub fn owner(&self, file: &File, id: u64, links: u64) -> io::Result<super::record::Owner> {
         let m = file.metadata()?;
         require(
@@ -240,7 +254,7 @@ impl VolumeGuard {
     }
     pub fn manifest(&self) -> Vec<u8> {
         let s = &self.spec;
-        let mut out = b"DRCV\x01".to_vec();
+        let mut out = b"DRCV\x02".to_vec();
         out.extend(s.id.to_be_bytes());
         out.extend(s.worker.to_be_bytes());
         out.extend(s.unit.to_be_bytes());
@@ -336,6 +350,22 @@ mod tests {
         if let Some(root) = std::env::var_os("DRC_TEST_LOCK") {
             assert!(directory(Path::new(&root)).unwrap().try_lock().is_err());
         }
+    }
+    #[test]
+    fn reject_previous_volume_before_index_open() -> io::Result<()> {
+        let (_tmp, s) = fixture();
+        let g = VolumeGuard::acquire(s.clone(), Mode::InitEmpty)?;
+        g.complete_init()?;
+        let mut raw = checked(&g.manifest())?.to_vec();
+        assert_eq!(&raw[..5], b"DRCV\x02");
+        raw[4] = 1;
+        let previous = seal(raw);
+        let path = s.root.join("MANIFEST");
+        fs::write(&path, &previous)?;
+        drop(g);
+        assert!(VolumeGuard::acquire(s, Mode::OpenExisting).is_err());
+        assert_eq!(fs::read(path)?, previous);
+        Ok(())
     }
     #[test]
     fn incomplete_and_public_volumes_fail_closed() {

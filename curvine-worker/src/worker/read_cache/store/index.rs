@@ -22,6 +22,12 @@ pub(super) fn file_key(id: u64) -> [u8; 9] {
     k
 }
 
+pub(super) fn owner_key(id: u64) -> [u8; 9] {
+    let mut key = file_key(id);
+    key[0] = b'o';
+    key
+}
+
 pub(super) struct Index {
     pub db: DBEngine,
     pub high: u64,

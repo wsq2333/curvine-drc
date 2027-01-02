@@ -68,7 +68,6 @@ impl Record {
         Ok(25 + self.encode()?.len() as u64 + self.len() as u64)
     }
 }
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Owner {
     pub volume: u128,
@@ -79,7 +78,6 @@ pub(super) struct Owner {
     pub nanos: u32,
 }
 
-#[cfg(test)]
 impl Owner {
     pub fn encode(self) -> io::Result<Vec<u8>> {
         require(

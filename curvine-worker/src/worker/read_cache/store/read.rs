@@ -4,7 +4,6 @@
 use super::super::budget::Budget;
 use super::{
     coordinator::{Catalog, Entry},
-    invalid,
     volume::VolumeGuard,
 };
 use bytes::Bytes;
@@ -12,10 +11,7 @@ use curvine_model::read_cache::{
     wire::Failure::{self, *},
     PageKey,
 };
-use std::{
-    io,
-    sync::{atomic::Ordering, Arc},
-};
+use std::sync::{atomic::Ordering, Arc};
 
 pub(super) struct Pin(Arc<Entry>);
 pub(super) enum Lookup {
@@ -39,34 +35,15 @@ impl Pin {
         }
         let r = &self.0.record;
         let ticket = budget.local_page(r.len()).ok_or(DrcBusy)?;
-        match volume.verify(r, false) {
-            Ok(data) => {
+        match volume.verify(r, self.0.owner) {
+            Ok(Some(data)) => {
                 let page = ticket.finish(Bytes::from(data)).ok_or(DrcInvalid)?;
                 self.0.recent.store(true, Ordering::Relaxed);
                 #[cfg(feature = "drc-test-support")]
                 volume.probe.disk_reads.fetch_add(1, Ordering::Release);
                 Ok(Lookup::Hit(page))
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::InvalidData
-                        | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
-                // Distinguish volume identity loss and unsafe file types from a bad page.
-                let check = || -> io::Result<()> {
-                    volume.check()?;
-                    volume.check_entry(&volume.pages, true)?;
-                    let p = volume.pages.join(r.name(false));
-                    match p.symlink_metadata() {
-                        Ok(_) => volume.check_entry(&p, false),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                        _ => Err(invalid()),
-                    }
-                };
-                check().map_err(|_| DrcCancelled)?;
+            Ok(None) => {
                 self.0.blocked.store(true, Ordering::Release);
                 Ok(Lookup::Invalidated)
             }
@@ -80,6 +57,7 @@ mod tests {
     use super::super::super::budget::fixture as budget;
     use super::super::{coordinator::fixture, record::specimen};
     use super::*;
+    use std::io;
     #[test]
     fn pins_survive_retirement_and_hold_no_get_slot() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
@@ -87,7 +65,7 @@ mod tests {
         let key = specimen(1).key;
         assert!(Pin::acquire(&c.catalog, &key).is_none());
         let r = c.begin(key.clone(), b"abc")?.unwrap();
-        let file = c.volume.stage(r.clone(), b"abc")?;
+        let file = c.stage(r.clone(), b"abc")?;
         c.publish(file, || true)?;
         let pin = Pin::acquire(&c.catalog, &key).unwrap();
         c.retire(r.id)?;
@@ -107,7 +85,7 @@ mod tests {
         let (_tmp, mut c) = fixture();
         let key = specimen(1).key;
         let r = c.begin(key.clone(), b"abc")?.unwrap();
-        let file = c.volume.stage(r.clone(), b"abc")?;
+        let file = c.stage(r.clone(), b"abc")?;
         c.publish(file, || true)?;
         let p = c.volume.pages.join(r.name(false));
         let mut raw = std::fs::read(&p)?;

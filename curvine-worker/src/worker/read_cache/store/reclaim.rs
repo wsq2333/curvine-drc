@@ -6,53 +6,43 @@ use super::{
     coordinator::Coordinator,
     index::{file_key, META},
     ledger::Stage,
-    record::{Record, State},
+    record::{Owner, Record, State},
     require,
     volume::VolumeGuard,
 };
 use curvine_rocksdb::WriteBatch;
-use std::{
-    fs::{self, File, OpenOptions},
-    io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-};
+use std::{io, os::fd::AsRawFd};
+pub(super) struct Removal {
+    pub record: Record,
+    owner: Option<Owner>,
+}
 
 pub(super) struct Reclaimed(u64);
 impl VolumeGuard {
-    pub fn remove(&self, r: &Record) -> io::Result<Reclaimed> {
+    pub fn remove(&self, target: &Removal) -> io::Result<Reclaimed> {
+        let r = &target.record;
         require(r.state == State::Retiring)?;
-        self.check()?;
-        self.check_entry(&self.pages, true)?;
-        for temp in [true, false] {
-            let path = self.pages.join(r.name(temp));
-            match path.symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-                Ok(_) => self.check_entry(&path, false)?,
+        let dir = self.page_dir()?;
+        if let Some(e) = self.evidence(r, target.owner)? {
+            let name = r.name(e.temp);
+            let current = self.checked_file(&self.pages.join(&name))?;
+            require(Some(self.owner(&current, r.id, 1)?) == target.owner)?;
+            let name = std::ffi::CString::new(name).map_err(|_| super::invalid())?;
+            // SAFETY: name is a single generated component in the pinned directory.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
             }
-            let handle = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)?;
-            let m = handle.metadata()?;
-            require(
-                m.nlink() == 1
-                    && m.dev() == self.spec.device
-                    && m.ino() == path.symlink_metadata()?.ino(),
-            )?;
-            fs::remove_file(&path)?;
             #[cfg(feature = "drc-test-support")]
             super::crash::cut("unlinked");
-
-            require(handle.metadata()?.nlink() == 0)?;
-            drop(handle);
+            use std::os::unix::fs::MetadataExt;
+            require(e.file.metadata()?.nlink() == 0)?;
         }
-        File::open(&self.pages)?.sync_all()?;
+        dir.sync_all()?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("deletion_sync");
 
         self.check()?;
-        self.check_entry(&self.pages, true)?;
+        self.page_dir()?;
         for temp in [true, false] {
             require(
                 matches!(self.pages.join(r.name(temp)).symlink_metadata(),Err(e) if e.kind()==io::ErrorKind::NotFound),
@@ -64,7 +54,7 @@ impl VolumeGuard {
 }
 
 impl Coordinator {
-    pub fn reclaimable(&self, id: u64) -> Option<Record> {
+    pub fn reclaimable(&self, id: u64) -> Option<Removal> {
         if self.physical.contains(&id)
             || self.retired.get(&id).is_some_and(|w| w.strong_count() != 0)
         {
@@ -73,19 +63,25 @@ impl Coordinator {
         self.files
             .get(&id)
             .filter(|r| r.state == State::Retiring)
-            .cloned()
+            .map(|r| Removal {
+                record: r.clone(),
+                owner: self.owners.get(&id).copied(),
+            })
     }
     pub fn release(&mut self, proof: Reclaimed) -> io::Result<()> {
         let id = proof.0;
         require(self.reclaimable(id).is_some())?;
         let mut w = WriteBatch::new(&self.index.db);
         w.delete_cf(META, file_key(id)).map_err(io::Error::other)?;
+        w.delete_cf(META, super::index::owner_key(id))
+            .map_err(io::Error::other)?;
         self.persist(w)?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("forget");
 
         self.ledger.change(id, Stage::Deleting, None)?;
         self.files.remove(&id);
+        self.owners.remove(&id);
         self.retired.remove(&id);
         #[cfg(feature = "drc-test-support")]
         self.volume.probe.reclaimed.notify_one();
@@ -97,11 +93,12 @@ impl Coordinator {
 mod tests {
     use super::super::{coordinator::fixture, read::Pin, record::specimen};
     use super::*;
+    use std::fs;
     #[test]
     fn last_pin_and_last_job_precede_refund() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
-        let stage = c.volume.stage(r.clone(), b"abc")?;
+        let stage = c.stage(r.clone(), b"abc")?;
         c.publish(stage, || true)?;
         let pin = Pin::acquire(&c.catalog, &r.key).unwrap();
         c.retire(r.id)?;
