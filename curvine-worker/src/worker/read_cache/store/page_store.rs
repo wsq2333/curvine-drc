@@ -10,16 +10,17 @@ use super::{
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     os::{
         fd::AsRawFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::Path,
 };
+
+pub(super) struct Prepared {
+    file: File,
+    pub record: Record,
+}
 
 /// Only a successful read-back and durable rename can produce a Staged value.
 pub(super) struct Staged(Record);
@@ -53,15 +54,13 @@ fn known_header(actual: &[u8], expected: &[u8]) -> io::Result<bool> {
     Ok(actual.len() == expected.len())
 }
 
-fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
-    let a = CString::new(src.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    let b = CString::new(dst.as_os_str().as_bytes()).map_err(|_| invalid())?;
+fn rename_new(dir: &File, a: &CString, b: &CString) -> io::Result<()> {
     // SAFETY: both paths are live C strings and the two names are in one private directory.
     if unsafe {
         libc::renameat2(
-            libc::AT_FDCWD,
+            dir.as_raw_fd(),
             a.as_ptr(),
-            libc::AT_FDCWD,
+            dir.as_raw_fd(),
             b.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -77,12 +76,16 @@ impl VolumeGuard {
         self.check()?;
         self.check_entry(&self.pages, true)?;
         let path = self.pages.join(r.name(temp));
-        let mut file = self.checked_file(&path)?;
+        let file = self.checked_file(&path)?;
+        self.read_back(r, &file, 1)
+    }
+
+    fn read_back(&self, r: &Record, mut file: &File, links: u64) -> io::Result<Vec<u8>> {
         let m = file.metadata()?;
         require(
             m.is_file()
                 && m.dev() == self.spec.device
-                && m.nlink() == 1
+                && m.nlink() == links
                 && m.len() == r.file_size()?
                 && m.blocks().checked_mul(512) == Some(r.charge),
         )?;
@@ -97,7 +100,12 @@ impl VolumeGuard {
         Ok(data)
     }
 
+    #[cfg(any(test, feature = "drc-test-support"))]
     pub fn stage(&self, r: Record, data: &[u8]) -> io::Result<Staged> {
+        self.assign(self.prepare(r, data)?)
+    }
+
+    pub fn prepare(&self, r: Record, data: &[u8]) -> io::Result<Prepared> {
         self.check()?;
         self.check_entry(&self.pages, true)?;
         require(
@@ -121,13 +129,12 @@ impl VolumeGuard {
         {
             return Err(io::Error::from_raw_os_error(libc::EDQUOT));
         }
-        let tmp = self.pages.join(r.name(true));
-        let dst = self.pages.join(r.name(false));
         let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .custom_flags(libc::O_TMPFILE | libc::O_NOFOLLOW)
             .mode(0o600)
-            .open(&tmp)?;
+            .open(&self.pages)?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("created");
 
@@ -145,13 +152,42 @@ impl VolumeGuard {
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("file_sync");
 
-        drop(file);
-        require(self.verify(&r, true)? == data)?;
-        rename_new(&tmp, &dst)?;
+        file.rewind()?;
+        require(self.read_back(&r, &file, 0)? == data)?;
+        Ok(Prepared { record: r, file })
+    }
+
+    pub fn assign(&self, prepared: Prepared) -> io::Result<Staged> {
+        let Prepared { file, record: r } = prepared;
+        self.check()?;
+        self.check_entry(&self.pages, true)?;
+        let dir = File::open(&self.pages)?;
+        let source =
+            CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| invalid())?;
+        let tmp = CString::new(r.name(true)).map_err(|_| invalid())?;
+        let dst = CString::new(r.name(false)).map_err(|_| invalid())?;
+        // SAFETY: the anonymous descriptor and directory stay open. Only the
+        // procfs reference to our own descriptor may be followed.
+        if unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                dir.as_raw_fd(),
+                tmp.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let named = self.checked_file(&self.pages.join(r.name(true)))?;
+        require(named.metadata()?.ino() == file.metadata()?.ino())?;
+        rename_new(&dir, &tmp, &dst)?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("renamed");
 
-        File::open(&self.pages)?.sync_all()?;
+        file.sync_all()?;
+        dir.sync_all()?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("dir_sync");
 
@@ -177,6 +213,23 @@ mod tests {
         assert!(!known_header(b"corrupt", &h)?);
         assert!(known_header(b"DRCP\x02", &h).is_err());
         assert!(known_header(&[0; 25], &h).is_err());
+        Ok(())
+    }
+    #[test]
+    fn anonymous_until_assignment() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+        let p = c.volume.prepare(r.clone(), b"abc")?;
+        assert_eq!(p.file.metadata()?.nlink(), 0);
+        assert_eq!(c.volume.pages.read_dir()?.count(), 0);
+        let sentinel = c.volume.pages.join(r.name(true));
+        std::fs::write(&sentinel, b"other")?;
+        assert_eq!(
+            c.volume.assign(p).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(sentinel)?, b"other");
+        assert!(!c.volume.pages.join(r.name(false)).exists());
         Ok(())
     }
     #[test]

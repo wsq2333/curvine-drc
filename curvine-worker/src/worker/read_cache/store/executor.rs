@@ -3,7 +3,13 @@
 
 //! Storage-only threads, with one reserved result cell per submitted job.
 use super::super::budget::Charge;
-use super::{coordinator::Coordinator, invalid, page_store::Staged, reclaim::Reclaimed, require};
+use super::{
+    coordinator::Coordinator,
+    invalid,
+    page_store::{Prepared, Staged},
+    reclaim::Reclaimed,
+    require,
+};
 use bytes::Bytes;
 use curvine_model::read_cache::PageKey;
 use std::{
@@ -95,12 +101,16 @@ pub(super) struct Fill {
     pub hold: Box<dyn Send>,
     pub reserved: Charge,
 }
+enum Completion {
+    Prepared(Prepared),
+    Named(Staged),
+}
 struct Writing {
     id: u64,
     until: Instant,
     hold: Option<Box<dyn Send>>,
     _retained: Arc<Charge>,
-    done: oneshot::Receiver<io::Result<Staged>>,
+    done: oneshot::Receiver<io::Result<Completion>>,
 }
 struct Removing {
     id: u64,
@@ -142,6 +152,7 @@ impl Driver {
     }
     fn start(&mut self, f: Fill) -> io::Result<()> {
         if !self.accepting.load(Ordering::Acquire)
+            || self.active.len() >= self.writers.workers.len() * 2
             || Instant::now() < self.resume_fills
             || Instant::now() >= f.until
             || !(self.allowed)(&f.key)
@@ -158,7 +169,7 @@ impl Driver {
         let charge = retained.clone();
         let rx = self.writers.sender.run(move || {
             let _charge = charge;
-            volume.stage(r, &f.bytes)
+            volume.prepare(r, &f.bytes).map(Completion::Prepared)
         });
         if let Some(done) = rx {
             self.c.physical.insert(id);
@@ -189,11 +200,31 @@ impl Driver {
                 Err(Empty) => continue,
                 Err(Closed) => return Err(invalid()),
                 Ok(result) => {
+                    let result = match result {
+                        Ok(Completion::Prepared(p)) => {
+                            if current.hold.is_some() && (self.allowed)(&p.record.key) {
+                                let volume = self.c.volume.clone();
+                                if let Some(done) = self
+                                    .writers
+                                    .sender
+                                    .run(move || volume.assign(p).map(Completion::Named))
+                                {
+                                    current.done = done;
+                                    continue;
+                                }
+                            } else {
+                                drop(p);
+                            }
+                            Ok(None)
+                        }
+                        Ok(Completion::Named(staged)) => Ok(Some(staged)),
+                        Err(e) => Err(e),
+                    };
                     let job = self.active.swap_remove(i);
                     self.c.physical.remove(&id);
                     let mut published = false;
                     match result {
-                        Ok(staged) if job.hold.is_some() => {
+                        Ok(Some(staged)) if job.hold.is_some() => {
                             let key = self.c.files.get(&id).ok_or_else(invalid)?.key.clone();
                             published = self.c.publish(staged, || {
                                 self.accepting.load(Ordering::Acquire)
