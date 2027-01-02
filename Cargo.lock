@@ -2043,7 +2043,7 @@ dependencies = [
  "bitflags 2.13.2",
  "crossterm_winapi",
  "document-features",
- "parking_lot",
+ "parking_lot 0.12.4",
  "rustix 1.1.6",
  "winapi",
 ]
@@ -2324,7 +2324,7 @@ dependencies = [
  "mysql",
  "native-tls",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "postgres",
  "postgres-native-tls",
@@ -2360,7 +2360,7 @@ dependencies = [
  "async-trait",
  "axum 0.7.9",
  "linkme",
- "parking_lot",
+ "parking_lot 0.13.0",
  "reqwest 0.11.27",
  "serde",
  "serde_json",
@@ -2426,7 +2426,7 @@ dependencies = [
  "nix",
  "num_enum",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project-lite",
  "pkg-config",
  "serde",
@@ -2575,7 +2575,7 @@ dependencies = [
  "mini-moka",
  "num_enum",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "prost 0.11.9",
  "raft",
  "rand 0.8.5",
@@ -2786,7 +2786,7 @@ dependencies = [
  "murmur3",
  "num_enum",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rand 0.8.5",
  "rolling-file",
  "serde",
@@ -2910,7 +2910,7 @@ dependencies = [
  "log",
  "mysql",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "prost 0.11.9",
  "raft",
  "rusqlite",
@@ -3227,7 +3227,7 @@ dependencies = [
  "libc",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.13.0",
  "prost 0.11.9",
  "serde_json",
  "tempfile",
@@ -3311,9 +3311,9 @@ checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
 dependencies = [
  "cfg-if",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.13",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.11",
 ]
 
 [[package]]
@@ -3325,9 +3325,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.13",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.11",
 ]
 
 [[package]]
@@ -3369,7 +3369,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.4",
  "rand 0.9.2",
  "regex",
  "sqlparser 0.59.0",
@@ -3400,7 +3400,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.4",
  "tokio",
 ]
 
@@ -3579,7 +3579,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.12.4",
  "rand 0.9.2",
  "tempfile",
  "url",
@@ -3720,7 +3720,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "parking_lot 0.12.4",
  "paste",
 ]
 
@@ -3799,7 +3799,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap 2.15.0",
  "itertools 0.14.0",
- "parking_lot",
+ "parking_lot 0.12.4",
  "paste",
  "petgraph 0.8.3",
  "tokio",
@@ -3834,7 +3834,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap 2.15.0",
  "itertools 0.14.0",
- "parking_lot",
+ "parking_lot 0.12.4",
 ]
 
 [[package]]
@@ -3881,7 +3881,7 @@ dependencies = [
  "indexmap 2.15.0",
  "itertools 0.14.0",
  "log",
- "parking_lot",
+ "parking_lot 0.12.4",
  "pin-project-lite",
  "tokio",
 ]
@@ -3914,7 +3914,7 @@ dependencies = [
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "parking_lot 0.12.4",
 ]
 
 [[package]]
@@ -6667,6 +6667,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6977,7 +6986,7 @@ dependencies = [
  "equivalent",
  "event-listener",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.4",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -7417,7 +7426,7 @@ dependencies = [
  "hyper 1.13.1",
  "itertools 0.14.0",
  "md-5 0.10.6",
- "parking_lot",
+ "parking_lot 0.12.4",
  "percent-encoding",
  "quick-xml 0.38.4",
  "rand 0.9.2",
@@ -7683,8 +7692,18 @@ version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70d58bf43669b5795d1576d0641cfb6fbb2057bf629506267a92807158584a13"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.13",
+ "parking_lot_core 0.9.11",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -7698,6 +7717,18 @@ dependencies = [
  "redox_syscall 0.5.17",
  "smallvec",
  "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.2",
+ "smallvec",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -8527,7 +8558,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "memchr",
- "parking_lot",
+ "parking_lot 0.12.4",
  "procfs",
  "protobuf",
  "thiserror 1.0.69",
@@ -8581,7 +8612,7 @@ version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac6c3320f9abac597dcbc668774ef006702672474aad53c6d596b62e487b40b1"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -10120,7 +10151,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -10132,7 +10163,7 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54254b8531cafa275c5e096f62d48c81435d1015405a91198ddb11e967301d40"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -10670,7 +10701,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -10910,7 +10941,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "parking_lot",
+ "parking_lot 0.12.4",
  "percent-encoding",
  "phf 0.13.1",
  "pin-project-lite",
