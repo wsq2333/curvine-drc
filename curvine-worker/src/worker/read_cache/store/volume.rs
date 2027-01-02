@@ -33,6 +33,7 @@ pub enum Mode {
 
 pub struct VolumeGuard {
     pub spec: VolumeSpec,
+    pub bytes: super::super::budget::Usage,
     #[cfg(feature = "drc-test-support")]
     pub probe: std::sync::Arc<super::Probe>,
     pub(super) root: File,
@@ -65,7 +66,19 @@ fn directory(path: &Path) -> io::Result<File> {
 }
 
 impl VolumeGuard {
+    #[cfg(any(test, feature = "drc-test-support"))]
     pub fn acquire(spec: VolumeSpec, mode: Mode) -> io::Result<Self> {
+        Self::metered(
+            spec,
+            mode,
+            super::super::budget::Usage::new(super::super::budget::VERIFY_CHUNK),
+        )
+    }
+    pub fn metered(
+        spec: VolumeSpec,
+        mode: Mode,
+        bytes: super::super::budget::Usage,
+    ) -> io::Result<Self> {
         let p = &spec.root;
         require(
             p.is_absolute()
@@ -112,6 +125,7 @@ impl VolumeGuard {
         root.try_lock().map_err(io::Error::other)?;
         let mut guard = Self {
             pages_dir: None,
+            bytes,
             #[cfg(feature = "drc-test-support")]
             probe: Default::default(),
             pages: p.join("pages"),

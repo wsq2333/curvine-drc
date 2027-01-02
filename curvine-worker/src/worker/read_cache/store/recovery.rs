@@ -84,6 +84,10 @@ impl Index {
             )?;
         }
         let mut seen = HashSet::new();
+        let mut scratch = g
+            .bytes
+            .scratch(super::super::budget::VERIFY_CHUNK)
+            .ok_or_else(invalid)?;
         for file in g.pages.read_dir()? {
             let e = file?;
             let name = e.file_name();
@@ -96,7 +100,7 @@ impl Index {
             let owner = *plan.owners.get(&id).ok_or_else(invalid)?;
             if r.state == State::Live {
                 require(!temp)?;
-                if g.verify(r, owner)?.is_none() {
+                if !g.verify_stream(r, owner, &mut scratch.data)? {
                     plan.retire.insert(id);
                 }
             } else {
@@ -124,6 +128,7 @@ use std::sync::Arc;
 impl Coordinator {
     /// Construction is the readiness barrier. Neither the private map nor the
     /// database is handed to a reader before the second complete inventory.
+    #[cfg(any(test, feature = "drc-test-support"))]
     pub fn recover(
         spec: VolumeSpec,
         mode: Mode,
@@ -131,8 +136,26 @@ impl Coordinator {
         max_records: usize,
         allowed: impl Fn(&PageKey) -> bool,
     ) -> io::Result<Self> {
+        Self::recover_metered(
+            super::super::budget::Usage::new(super::super::budget::VERIFY_CHUNK),
+            spec,
+            mode,
+            limits,
+            max_records,
+            allowed,
+        )
+    }
+
+    pub fn recover_metered(
+        bytes: super::super::budget::Usage,
+        spec: VolumeSpec,
+        mode: Mode,
+        limits: Quota,
+        max_records: usize,
+        allowed: impl Fn(&PageKey) -> bool,
+    ) -> io::Result<Self> {
         require(max_records >= limits.entries)?;
-        let volume = Arc::new(VolumeGuard::acquire(spec, mode)?);
+        let volume = Arc::new(VolumeGuard::metered(spec, mode, bytes)?);
         let (index, plan) = match mode {
             Mode::InitEmpty => (Index::open(&volume, mode, false)?, Plan::default()),
             Mode::OpenExisting => {

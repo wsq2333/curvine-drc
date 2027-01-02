@@ -47,6 +47,37 @@ impl Usage {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const VERIFY_CHUNK: usize = 64 << 10;
+
+#[cfg(target_os = "linux")]
+pub(crate) struct Scratch {
+    // Fields drop in declaration order, so memory goes away before the charge.
+    pub data: Box<[u8]>,
+    _charge: Charge,
+}
+
+#[cfg(target_os = "linux")]
+impl Usage {
+    pub(crate) fn scratch(&self, len: usize) -> Option<Scratch> {
+        let n = len.min(VERIFY_CHUNK);
+        if n == 0 {
+            return None;
+        }
+        let charge = self.reserve(n)?;
+        Some(Scratch {
+            data: vec![0; n].into_boxed_slice(),
+            _charge: charge,
+        })
+    }
+    pub(crate) fn fits_storage(&self, page: usize, retained: usize, writers: usize) -> bool {
+        page.checked_mul(2)
+            .and_then(|n| retained.checked_add(n))
+            .and_then(|n| n.checked_add(writers.checked_mul(VERIFY_CHUNK)?))
+            .is_some_and(|n| self.can_fit(n))
+    }
+}
+
 pub struct Limits {
     pub connections: usize,
     pub handshakes: usize,
@@ -164,6 +195,34 @@ pub(crate) fn fixture() -> Arc<Budget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn scratch_and_get_share_exact_budget() {
+        let page = 4 << 20;
+        let floor = 3 * page + VERIFY_CHUNK;
+        let mut b = Arc::try_unwrap(fixture()).ok().unwrap();
+        b.bytes = Usage::new(floor);
+        assert!(b.bytes.fits_storage(page, page, 1));
+        assert!(!Usage::new(floor - 1).fits_storage(page, page, 1));
+        assert!(!b.bytes.fits_storage(page, page, 2));
+        assert!(!b.bytes.fits_storage(page, usize::MAX, 1));
+        assert!(!b.bytes.fits_storage(page, page, usize::MAX));
+        let retained = b
+            .page(page)
+            .unwrap()
+            .finish(Bytes::from(vec![1; page]))
+            .unwrap();
+        let chunk = b.bytes.scratch(page).unwrap();
+        let second = b.page(page).unwrap();
+        assert_eq!(retained.len() + chunk.data.len() + 2 * page, floor);
+        assert_eq!(b.bytes.used(), floor);
+        assert!(b.bytes.scratch(1).is_none());
+        drop((second, retained));
+        assert_eq!(b.bytes.used(), VERIFY_CHUNK);
+        drop(chunk);
+        assert!(b.idle());
+    }
+
     #[test]
     fn checked_charges_roll_back_and_follow_the_last_slice() {
         let usage = Usage::new(usize::MAX);

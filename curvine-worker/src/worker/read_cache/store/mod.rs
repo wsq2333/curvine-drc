@@ -51,6 +51,7 @@ pub struct StoreOptions {
 impl Storage {
     pub(super) fn open(
         opts: StoreOptions,
+        bytes: super::budget::Usage,
         allowed: executor::Access,
     ) -> io::Result<std::sync::Arc<Self>> {
         let limits = opts.limits;
@@ -65,7 +66,8 @@ impl Storage {
                     .is_some(),
         )?;
         ledger::Ledger::new(opts.quota)?;
-        let c = coordinator::Coordinator::recover(
+        let c = coordinator::Coordinator::recover_metered(
+            bytes,
             opts.volume,
             opts.mode,
             opts.quota,
@@ -85,7 +87,7 @@ mod lifecycle {
     #[tokio::test]
     async fn drain_before_reopen() -> io::Result<()> {
         let (_tmp, s) = volume::fixture();
-        let build = |mode| {
+        let build = |mode, bytes| {
             let worker = Peer::Worker {
                 cluster: "c".into(),
                 id: 1,
@@ -101,7 +103,7 @@ mod lifecycle {
                     per_key: 1,
                     heads: 1,
                     gets: 1,
-                    bytes: 16 << 20,
+                    bytes,
                 },
             ));
             let (svc, _) = service_with_budget(worker, budget);
@@ -119,11 +121,16 @@ mod lifecycle {
                 },
             })
         };
-        let svc = build(Mode::InitEmpty)?;
-        assert!(svc.active() && build(Mode::OpenExisting).is_err());
+        let floor = (12 << 20) + (64 << 10);
+        for n in [12 << 20, floor - 1] {
+            assert!(build(Mode::InitEmpty, n).is_err());
+            assert_eq!(s.root.read_dir()?.count(), 0);
+        }
+        let svc = build(Mode::InitEmpty, floor)?;
+        assert!(svc.active() && build(Mode::OpenExisting, floor).is_err());
         svc.shutdown().await;
         assert!(!svc.active());
-        let fresh = build(Mode::OpenExisting)?;
+        let fresh = build(Mode::OpenExisting, floor)?;
         svc.shutdown().await;
         fresh.shutdown().await;
         Ok(())

@@ -77,6 +77,39 @@ fn rename_new(dir: &File, a: &CString, b: &CString) -> io::Result<()> {
     Ok(())
 }
 
+/// Distinguish a local accounting refusal from any actual filesystem error.
+#[derive(Debug)]
+pub(super) struct NoScratch;
+impl std::fmt::Display for NoScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DRC verification budget exhausted")
+    }
+}
+impl std::error::Error for NoScratch {}
+
+fn compare(
+    mut file: impl Read,
+    len: usize,
+    crc: u32,
+    expected: Option<&[u8]>,
+    buf: &mut [u8],
+) -> io::Result<bool> {
+    require(!buf.is_empty() && expected.is_none_or(|data| data.len() == len))?;
+    let mut offset = 0;
+    let mut actual = 0;
+    while offset < len {
+        let n = buf.len().min(len - offset);
+        let chunk = &mut buf[..n];
+        file.read_exact(chunk)?;
+        if expected.is_some_and(|data| chunk != &data[offset..offset + n]) {
+            return Ok(false);
+        }
+        actual = crc32c::crc32c_append(actual, chunk);
+        offset += n;
+    }
+    Ok(file.read(&mut [0])? == 0 && actual == crc)
+}
+
 impl VolumeGuard {
     /// A missing file or damage to a known payload can be repaired. Foreign
     /// identity, conflicting names and unknown formats must stop the volume.
@@ -123,12 +156,21 @@ impl VolumeGuard {
         Ok((e.file.read(&mut [0])? == 0 && crc32c::crc32c(&data) == r.crc).then_some(data))
     }
 
-    fn read_back(&self, r: &Record, mut file: &File, links: u64) -> io::Result<Vec<u8>> {
+    pub fn verify_stream(&self, r: &Record, owner: Owner, buf: &mut [u8]) -> io::Result<bool> {
+        let Some(e) = self.evidence(r, Some(owner))? else {
+            return Ok(false);
+        };
+        let ok = e.complete && compare(e.file, r.len(), r.crc, None, buf)?;
+        self.page_dir()?;
+        Ok(ok)
+    }
+
+    fn read_back(&self, r: &Record, mut file: &File, data: &[u8]) -> io::Result<()> {
         let m = file.metadata()?;
         require(
             m.is_file()
                 && m.dev() == self.spec.device
-                && m.nlink() == links
+                && m.nlink() == 0
                 && m.len() == r.file_size()?
                 && m.blocks().checked_mul(512) == Some(r.charge),
         )?;
@@ -136,11 +178,19 @@ impl VolumeGuard {
         let mut actual = vec![0; h.len()];
         file.read_exact(&mut actual)?;
         require(h == actual)?;
-        let mut data = vec![0; r.len()];
-        file.read_exact(&mut data)?;
-        require(file.read(&mut [0])? == 0 && crc32c::crc32c(&data) == r.crc)?;
-        self.check()?;
-        Ok(data)
+        let mut scratch = self
+            .bytes
+            .scratch(r.len())
+            .ok_or_else(|| io::Error::other(NoScratch))?;
+        require(compare(
+            file,
+            r.len(),
+            r.crc,
+            Some(data),
+            &mut scratch.data,
+        )?)?;
+        self.page_dir()?;
+        Ok(())
     }
 
     pub fn prepare(&self, r: Record, data: &[u8]) -> io::Result<Prepared> {
@@ -195,7 +245,7 @@ impl VolumeGuard {
         super::crash::cut("file_sync");
 
         file.rewind()?;
-        require(self.read_back(&r, &file, 0)? == data)?;
+        self.read_back(&r, &file, data)?;
         let owner = self.owner(&file, r.id, 0)?;
         Ok(Prepared {
             record: r,
@@ -254,6 +304,25 @@ impl VolumeGuard {
 mod tests {
     use super::super::{coordinator::fixture, record::specimen};
     use super::*;
+    #[test]
+    fn streaming_verification() -> io::Result<()> {
+        let mut scratch = vec![0; 64 << 10];
+        for n in [1, 65535, 65536, 65537, 4 << 20] {
+            let data = vec![42; n];
+            let crc = crc32c::crc32c(&data);
+            let check = |input: &[u8], buf: &mut [u8]| compare(input, n, crc, Some(&data), buf);
+            assert!(check(&data, &mut scratch)?);
+            assert!(compare(data.as_slice(), n, crc, None, &mut scratch)?);
+            assert!(!compare(data.as_slice(), n, crc ^ 1, None, &mut scratch)?);
+            assert!(check(&data[..n - 1], &mut scratch).is_err());
+            let mut changed = data.clone();
+            changed.push(1);
+            assert!(!check(&changed, &mut scratch)?);
+            changed[n - 1] ^= 1;
+            assert!(!check(&changed[..n], &mut scratch)?);
+        }
+        Ok(())
+    }
     #[test]
     fn version_precedes_length() -> io::Result<()> {
         let mut h = b"DRCP\x01".to_vec();

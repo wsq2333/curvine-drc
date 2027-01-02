@@ -233,6 +233,9 @@ impl Driver {
                                     && (self.allowed)(&key)
                             })?;
                         }
+                        Err(e)
+                            if e.get_ref()
+                                .is_some_and(|e| e.is::<super::page_store::NoScratch>()) => {}
                         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
                             self.resume_fills = Instant::now() + Duration::from_secs(1);
                         }
@@ -349,6 +352,33 @@ mod tests {
         assert_eq!(usage.used(), 0);
         drop(lane);
         assert!(ok.load(Ordering::Acquire));
+        Ok(())
+    }
+    #[test]
+    fn exhausted_scratch_abandons_fill_only() -> io::Result<()> {
+        let (_tmp, c) = fixture();
+        let all = c.volume.bytes.reserve(64 << 10).unwrap();
+        let mut driver = Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))?;
+        let usage = Usage::new(3);
+        let end = Instant::now() + Duration::from_secs(10);
+        driver.start(Fill {
+            key: specimen(1).key,
+            bytes: Bytes::from_static(b"abc"),
+            until: end,
+            hold: Box::new(()),
+            reserved: usage.reserve(3).unwrap(),
+        })?;
+        assert_eq!(driver.active.len(), 1);
+        while !driver.c.files.is_empty() {
+            driver.tick()?;
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        driver.c.ensure()?;
+        assert!(driver.c.catalog.lock().is_empty());
+        assert_eq!(usage.used(), 0);
+        drop(all);
+        assert_eq!(driver.c.volume.bytes.used(), 0);
         Ok(())
     }
     #[test]

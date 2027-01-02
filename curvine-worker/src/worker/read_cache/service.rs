@@ -160,12 +160,11 @@ impl Service {
         let mut grants = vec![];
         for p in &self.partitions {
             let size = p.mount.binding.page_size;
-            let minimum = opts
-                .limits
-                .retained_bytes
-                .checked_add(2 * size as usize)
-                .ok_or_else(fail)?;
-            if !self.budget.bytes.can_fit(minimum) {
+            if !self.budget.bytes.fits_storage(
+                size as usize,
+                opts.limits.retained_bytes,
+                opts.limits.writers,
+            ) {
                 return Err(fail());
             }
             let until = p
@@ -182,6 +181,7 @@ impl Service {
         }
         let storage = super::store::Storage::open(
             opts,
+            self.budget.bytes.clone(),
             Arc::new(move |k| {
                 let o = k.object();
                 grants.iter().any(|(source, size, until)| {
