@@ -1,0 +1,242 @@
+// Copyright 2027 Curvine Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{checked, invalid, require, seal};
+use curvine_sys::FsStats;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone)]
+pub struct VolumeSpec {
+    pub root: PathBuf,
+    pub id: u128,
+    pub cluster: String,
+    pub worker: u32,
+    pub device: u64,
+    pub public_devices: Vec<u64>,
+    pub unit: u64,
+    #[cfg(test)]
+    pub simulated: bool,
+}
+#[derive(Clone, Copy)]
+pub enum Mode {
+    InitEmpty,
+    OpenExisting,
+}
+
+pub struct VolumeGuard {
+    pub spec: VolumeSpec,
+    root: File,
+    pub pages: PathBuf,
+    mount: u64,
+}
+
+fn mount_id(f: &File) -> io::Result<u64> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
+    info.lines()
+        .find_map(|s| s.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(invalid)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+impl VolumeGuard {
+    pub fn acquire(spec: VolumeSpec, mode: Mode) -> io::Result<Self> {
+        let p = &spec.root;
+        require(
+            p.is_absolute()
+                && p.canonicalize()?.as_os_str() == p.as_os_str()
+                && p.parent().is_some(),
+        )?;
+        require(
+            spec.id != 0
+                && spec.worker != 0
+                && !spec.cluster.trim().is_empty()
+                && spec.cluster.len() <= 256
+                && spec.unit.is_power_of_two()
+                && spec.unit >= 512
+                && spec.device != 0
+                && !spec.public_devices.contains(&spec.device),
+        )?;
+        let root = directory(p)?;
+        let m = root.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        require(
+            m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o077 == 0
+                && m.dev() == spec.device,
+        )?;
+        let mount = mount_id(&root)?;
+        #[cfg(test)]
+        let simulated = spec.simulated;
+        #[cfg(not(test))]
+        let simulated = false;
+        if !simulated {
+            require(
+                p.parent().ok_or_else(invalid)?.metadata()?.dev() != m.dev()
+                    && m.blksize() == spec.unit,
+            )?;
+        }
+        root.try_lock().map_err(io::Error::other)?;
+        let guard = Self {
+            pages: p.join("pages"),
+            root,
+            spec,
+            mount,
+        };
+        guard.check()?;
+        let root = &guard.spec.root;
+        match mode {
+            Mode::InitEmpty => {
+                require(fs::read_dir(root)?.next().is_none())?;
+                let mut marker = File::create_new(root.join("INITIALIZING"))?;
+                marker.write_all(&guard.manifest())?;
+                marker.sync_all()?;
+                fs::create_dir(&guard.pages)?;
+                fs::create_dir(root.join("index"))?;
+                guard.root.sync_all()?;
+            }
+            Mode::OpenExisting => {
+                let manifest = root.join("MANIFEST");
+                guard.check_entry(&manifest, false)?;
+                require(manifest.metadata()?.len() <= 512)?;
+                let raw = fs::read(manifest)?;
+                checked(&raw)?;
+                require(raw == guard.manifest())?;
+                guard.validate_layout()?;
+            }
+        }
+        Ok(guard)
+    }
+    pub fn check(&self) -> io::Result<()> {
+        let path = &self.spec.root;
+        let dir = directory(path)?;
+        let m = dir.metadata()?;
+        require(
+            m.ino() == self.root.metadata()?.ino()
+                && m.dev() == self.spec.device
+                && mount_id(&dir)? == self.mount
+                && m.mode() & 0o077 == 0,
+        )?;
+        FsStats::new(path.to_str().ok_or_else(invalid)?)
+            .check_dir()
+            .map_err(|_| invalid())
+    }
+    pub fn check_entry(&self, p: &Path, dir: bool) -> io::Result<()> {
+        let m = p.symlink_metadata()?;
+        require(if dir {
+            m.is_dir()
+        } else {
+            m.is_file() && m.nlink() == 1
+        })?;
+        let handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)?;
+        require(handle.metadata()?.dev() == self.spec.device && mount_id(&handle)? == self.mount)
+    }
+    pub fn validate_layout(&self) -> io::Result<()> {
+        self.check()?;
+        for e in fs::read_dir(&self.spec.root)? {
+            require(matches!(
+                e?.file_name().to_str(),
+                Some("pages" | "index" | "MANIFEST")
+            ))?;
+        }
+        self.check_entry(&self.pages, true)?;
+        self.check_entry(&self.spec.root.join("index"), true)
+    }
+    pub fn manifest(&self) -> Vec<u8> {
+        let s = &self.spec;
+        let mut out = b"DRCV\x01".to_vec();
+        out.extend(s.id.to_be_bytes());
+        out.extend(s.worker.to_be_bytes());
+        out.extend(s.unit.to_be_bytes());
+        out.extend(s.cluster.as_bytes());
+        seal(out)
+    }
+    pub fn complete_init(&self) -> io::Result<()> {
+        self.check()?;
+        let p = &self.spec.root;
+        let target = p.join("MANIFEST");
+        require(!target.try_exists()?)?;
+        fs::rename(p.join("INITIALIZING"), target)?;
+        self.root.sync_all()?;
+        self.validate_layout()
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fixture() -> (tempfile::TempDir, VolumeSpec) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let spec = VolumeSpec {
+        device: root.metadata().unwrap().dev(),
+        root,
+        id: 1,
+        worker: 1,
+        cluster: "c".into(),
+        unit: 4096,
+        public_devices: vec![],
+        simulated: true,
+    };
+    (tmp, spec)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_volume() {
+        let (_tmp, s) = fixture();
+        let g = VolumeGuard::acquire(s.clone(), Mode::InitEmpty).unwrap();
+        g.complete_init().unwrap();
+        assert!(VolumeGuard::acquire(s.clone(), Mode::OpenExisting).is_err());
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("DRC_TEST_LOCK", &s.root)
+            .args([
+                "--exact",
+                "worker::read_cache::store::volume::tests::contender",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed")
+        );
+        drop(g);
+        VolumeGuard::acquire(s.clone(), Mode::OpenExisting).unwrap();
+        let mut wrong = s.clone();
+        wrong.id += 1;
+        assert!(VolumeGuard::acquire(wrong, Mode::OpenExisting).is_err());
+        assert!(VolumeGuard::acquire(s, Mode::InitEmpty).is_err());
+    }
+    #[test]
+    fn contender() {
+        if let Some(root) = std::env::var_os("DRC_TEST_LOCK") {
+            assert!(directory(Path::new(&root)).unwrap().try_lock().is_err());
+        }
+    }
+    #[test]
+    fn incomplete_and_public_volumes_fail_closed() {
+        let (_tmp, mut s) = fixture();
+        s.public_devices.push(s.device);
+        assert!(VolumeGuard::acquire(s.clone(), Mode::InitEmpty).is_err());
+        s.public_devices.clear();
+        VolumeGuard::acquire(s.clone(), Mode::InitEmpty).unwrap();
+        assert!(VolumeGuard::acquire(s, Mode::OpenExisting).is_err());
+    }
+}

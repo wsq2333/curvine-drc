@@ -3199,6 +3199,7 @@ dependencies = [
  "async-trait",
  "axum 0.7.9",
  "bytes",
+ "crc32c",
  "curvine-alloc",
  "curvine-client-core",
  "curvine-config",
@@ -3222,11 +3223,13 @@ dependencies = [
  "curvine-unified-fs",
  "curvine-web",
  "dashmap 5.5.3",
+ "libc",
  "log",
  "once_cell",
  "parking_lot",
  "prost 0.11.9",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

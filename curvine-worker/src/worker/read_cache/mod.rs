@@ -7,3 +7,6 @@ pub mod flight;
 pub mod page;
 pub mod service;
 pub mod stat;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod store;

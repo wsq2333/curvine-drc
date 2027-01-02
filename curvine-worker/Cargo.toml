@@ -17,6 +17,8 @@ drc-test-support = [
     "curvine-unified-fs/distributed-read-cache",
 ]
 distributed-read-cache = [
+    "dep:crc32c",
+    "dep:libc",
     "curvine-rpc/distributed-read-cache",
     "curvine-config/distributed-read-cache",
     "curvine-model/distributed-read-cache",
@@ -40,6 +42,8 @@ fault-injection = [
 ]
 
 [dependencies]
+crc32c = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 curvine-unified-fs = { workspace = true, optional = true }
 curvine-ufs-opendal = { workspace = true, optional = true }
 curvine-core-error = { workspace = true }
@@ -73,6 +77,7 @@ bytes = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 curvine-master = { workspace = true }
 prost = { workspace = true }
