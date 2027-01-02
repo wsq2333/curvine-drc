@@ -1,0 +1,165 @@
+// Copyright 2027 Curvine Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Deterministic test-only crash barriers. The parent process owns termination.
+use super::{
+    coordinator::Coordinator,
+    ledger::{Quota, Space},
+    require,
+    volume::{Mode, VolumeSpec},
+};
+use curvine_model::read_cache::{ObjectKey, PageKey, RouteKey};
+use std::{cell::Cell, io, os::unix::fs::MetadataExt, path::Path};
+
+type Hook = fn(&'static str);
+thread_local! {
+ static HOOK:Cell<Option<Hook>>=const{Cell::new(None)};
+}
+pub(super) fn cut(point: &'static str) {
+    if let Some(hook) = HOOK.get() {
+        hook(point)
+    }
+}
+fn open(root: &Path, mode: Mode) -> io::Result<Coordinator> {
+    let s = VolumeSpec {
+        root: root.into(),
+        id: 7,
+        cluster: "crash".into(),
+        worker: 1,
+        device: root.metadata()?.dev(),
+        public_devices: vec![],
+        unit: 4096,
+        simulated: true,
+    };
+    let q = Quota {
+        pages: Space {
+            bytes: 16 << 20,
+            inodes: 10,
+        },
+        margin: Space {
+            bytes: 1 << 20,
+            inodes: 10,
+        },
+        entries: 10,
+    };
+    Coordinator::recover(s, mode, q, 16, |_| true)
+}
+fn key(name: &str) -> PageKey {
+    let route = RouteKey::new("crash", 1, "d", name).unwrap();
+    ObjectKey::new(route, 1, &"c".repeat(32), "\"v1\"", 3)
+        .unwrap()
+        .page(1 << 20, 0)
+        .unwrap()
+}
+fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
+    let r = c.begin(key(name), b"abc")?.ok_or_else(super::invalid)?;
+    let id = r.id;
+    let staged = c.volume.stage(r, b"abc")?;
+    require(c.publish(staged, || true)?)?;
+    cut("visible");
+    Ok(id)
+}
+pub fn exercise(root: &Path, init: bool, replay: bool, hook: Hook) -> io::Result<()> {
+    if init || replay {
+        HOOK.set(Some(hook));
+    }
+    let mut c = open(
+        root,
+        if replay {
+            Mode::OpenExisting
+        } else {
+            Mode::InitEmpty
+        },
+    )?;
+    if !replay {
+        write(&mut c, "control")?;
+        HOOK.set(Some(hook));
+        let id = write(&mut c, "target")?;
+        let pin =
+            super::read::Pin::acquire(&c.catalog, &key("target")).ok_or_else(super::invalid)?;
+        c.retire(id)?;
+        require(c.reclaimable(id).is_none())?;
+        drop(pin);
+        cut("unpinned");
+        let successor = write(&mut c, "target")?;
+        require(successor > id)?;
+        cut("successor");
+        let proof = c.volume.remove(&c.reclaimable(id).unwrap())?;
+        c.release(proof)?;
+    }
+    HOOK.set(None);
+    Ok(())
+}
+pub fn inspect(root: &Path) -> io::Result<bool> {
+    let c = open(root, Mode::OpenExisting)?;
+    let catalog = c.catalog.lock();
+    let target = catalog.contains_key(&key("target"));
+    require(
+        catalog.contains_key(&key("control"))
+            && catalog.len() == 1 + usize::from(target)
+            && c.ledger.total().inodes == catalog.len() as u64
+            && c.ledger.total().bytes == 4096 * catalog.len() as u64
+            && c.volume.pages.read_dir()?.count() == catalog.len(),
+    )?;
+    let mut allocated = 0;
+    for f in c.volume.pages.read_dir()? {
+        let e = f?;
+        let bytes = std::fs::read(e.path())?;
+        require(bytes.starts_with(b"DRCP\x01") && bytes.ends_with(b"abc"))?;
+        allocated += e.metadata()?.blocks() * 512;
+    }
+    require(allocated == c.ledger.total().bytes)?;
+    for entry in catalog.values() {
+        require(c.volume.verify(&entry.record, false)? == b"abc")?;
+    }
+    Ok(target)
+}
+#[cfg(test)]
+thread_local! {
+ static FAULT:Cell<Option<&'static str>>=const{ Cell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn checkpoint(step: &str, healthy: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+    if FAULT.get() == Some(step) {
+        healthy.store(false, std::sync::atomic::Ordering::Release);
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    Ok(())
+}
+#[test]
+fn failed_submission_and_lost_confirmation() -> io::Result<()> {
+    use super::coordinator::fixture;
+    let cases = [
+        "intent_submit",
+        "intent_ack",
+        "publish_submit",
+        "publish_ack",
+    ];
+    for step in cases {
+        let (_tmp, mut c) = fixture();
+        let s = c.volume.spec.clone();
+        let limits = c.ledger.limits;
+        let k = key("target");
+        FAULT.set(Some(step));
+        let intent = c.begin(k.clone(), b"abc");
+        let publishing = step.starts_with("publish");
+        if publishing {
+            let record = intent?.unwrap();
+            let staged = c.volume.stage(record, b"abc")?;
+            assert!(c.publish(staged, || true).is_err());
+        } else {
+            assert!(intent.is_err());
+        }
+        FAULT.set(None);
+        assert!(c.ensure().is_err());
+        assert!(c.catalog.lock().is_empty());
+        assert_eq!(c.ledger.total().inodes, 1);
+        assert_eq!(c.volume.pages.read_dir()?.count(), usize::from(publishing));
+        assert!(c.begin(k.clone(), b"abc").is_err());
+        drop(c);
+        let c = Coordinator::recover(s, Mode::OpenExisting, limits, 64, |_| true)?;
+        assert_eq!(c.catalog.lock().contains_key(&k), step == "publish_ack");
+        assert_eq!(c.ledger.total().inodes, u64::from(step == "publish_ack"));
+    }
+    Ok(())
+}

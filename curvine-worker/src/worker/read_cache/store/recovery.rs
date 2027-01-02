@@ -181,6 +181,9 @@ impl Coordinator {
     }
     fn recover_delete(&mut self, id: u64) -> io::Result<()> {
         self.retire(id)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("replay");
+
         let r = self.reclaimable(id).ok_or_else(invalid)?;
         let done = self.volume.remove(&r)?;
         self.release(done)

@@ -121,6 +121,9 @@ impl VolumeGuard {
                 let mut marker = File::create_new(root.join("INITIALIZING"))?;
                 marker.write_all(&guard.manifest())?;
                 marker.sync_all()?;
+                #[cfg(feature = "drc-test-support")]
+                super::crash::cut("init_marker");
+
                 fs::create_dir(&guard.pages)?;
                 fs::create_dir(root.join("index"))?;
                 guard.root.sync_all()?;

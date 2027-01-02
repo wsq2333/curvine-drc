@@ -41,10 +41,16 @@ impl VolumeGuard {
                     && m.ino() == path.symlink_metadata()?.ino(),
             )?;
             fs::remove_file(&path)?;
+            #[cfg(feature = "drc-test-support")]
+            super::crash::cut("unlinked");
+
             require(handle.metadata()?.nlink() == 0)?;
             drop(handle);
         }
         File::open(&self.pages)?.sync_all()?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("deletion_sync");
+
         self.check()?;
         self.check_entry(&self.pages, true)?;
         for temp in [true, false] {
@@ -75,6 +81,9 @@ impl Coordinator {
         let mut w = WriteBatch::new(&self.index.db);
         w.delete_cf(META, file_key(id)).map_err(io::Error::other)?;
         self.persist(w)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("forget");
+
         self.ledger.change(id, Stage::Deleting, None)?;
         self.files.remove(&id);
         self.retired.remove(&id);

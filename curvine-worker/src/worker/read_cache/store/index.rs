@@ -52,6 +52,9 @@ impl Index {
             drop(db);
             File::open(&data)?.sync_all()?;
             File::open(&base)?.sync_all()?;
+            #[cfg(feature = "drc-test-support")]
+            super::crash::cut("init_db");
+
             g.complete_init()?;
         }
         g.validate_layout()?;

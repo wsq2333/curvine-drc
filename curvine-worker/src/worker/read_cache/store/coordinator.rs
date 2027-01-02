@@ -60,7 +60,12 @@ impl Coordinator {
     /// An error after submission can mean that the batch actually committed.
     pub fn persist(&self, w: WriteBatch<'_>) -> io::Result<()> {
         self.ensure()?;
-        w.commit_and_flush_wal(true).map_err(|e| {
+        #[cfg(all(test, feature = "drc-test-support"))]
+        super::crash::checkpoint("intent_submit", &self.healthy)?;
+        let result = w.commit_and_flush_wal(true);
+        #[cfg(all(test, feature = "drc-test-support"))]
+        super::crash::checkpoint("intent_ack", &self.healthy)?;
+        result.map_err(|e| {
             self.healthy.store(false, Ordering::Release);
             io::Error::other(e)
         })
@@ -94,7 +99,12 @@ impl Coordinator {
         if !self.ledger.reserve(id, rec.charge, self.volume.free()?) {
             return Ok(None);
         }
+
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("reserved");
         self.persist(w)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("intent");
         self.index.high = id;
         self.ledger
             .change(id, Stage::Reserved, Some(Stage::Writing))?;
@@ -154,6 +164,26 @@ impl Coordinator {
         if !authorized() {
             return Ok(false);
         }
+        #[cfg(feature = "drc-test-support")]
+        {
+            self.ensure()?;
+            #[cfg(test)]
+            super::crash::checkpoint("publish_submit", &self.healthy)?;
+            batch
+                .commit()
+                .and_then(|_| {
+                    super::crash::cut("batch");
+                    self.index.db.flush_wal(true)
+                })
+                .map_err(|e| {
+                    self.healthy.store(false, Ordering::Release);
+                    io::Error::other(e)
+                })?;
+            #[cfg(test)]
+            super::crash::checkpoint("publish_ack", &self.healthy)?;
+            super::crash::cut("published");
+        }
+        #[cfg(not(feature = "drc-test-support"))]
         self.persist(batch)?;
         let mut map = self.catalog.lock();
         self.ledger
@@ -196,6 +226,9 @@ impl Coordinator {
             }
             State::Retiring => return Ok(false),
         };
+
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("blocked");
         r.state = State::Retiring;
         w.put_cf(META, file_key(id), r.encode()?)
             .map_err(io::Error::other)?;
@@ -203,6 +236,9 @@ impl Coordinator {
         self.ledger.change(id, from, Some(Stage::Deleting))?;
         self.clock.forget(id);
         self.current.remove(&r.key);
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("retired");
+
         if let Some(e) = self.catalog.lock().remove(&r.key) {
             self.retired.insert(id, Arc::downgrade(&e));
         }

@@ -129,3 +129,6 @@ mod lifecycle {
         Ok(())
     }
 }
+
+#[cfg(feature = "drc-test-support")]
+pub mod crash;

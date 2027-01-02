@@ -103,18 +103,33 @@ impl VolumeGuard {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("created");
+
         // SAFETY: this private regular file is open and sizes are bounded by the page format.
         let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, r.file_size()? as i64) };
         if err != 0 {
             return Err(io::Error::from_raw_os_error(err));
         }
         file.write_all(&header(self, &r)?)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("partial");
+
         file.write_all(data)?;
         file.sync_all()?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("file_sync");
+
         drop(file);
         require(self.verify(&r, true)? == data)?;
         rename_new(&tmp, &dst)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("renamed");
+
         File::open(&self.pages)?.sync_all()?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("dir_sync");
+
         self.check()?;
         Ok(Staged(r))
     }
