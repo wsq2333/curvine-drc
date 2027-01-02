@@ -103,6 +103,142 @@ impl Index {
     }
 }
 
+use super::{
+    coordinator::{Coordinator, Entry},
+    ledger::{Quota, Space, Stage},
+    volume::{Mode, VolumeSpec},
+};
+use std::sync::Arc;
+
+impl Coordinator {
+    /// Construction is the readiness barrier. Neither the private map nor the
+    /// database is handed to a reader before the second complete inventory.
+    pub fn recover(
+        spec: VolumeSpec,
+        mode: Mode,
+        limits: Quota,
+        max_records: usize,
+        allowed: impl Fn(&PageKey) -> bool,
+    ) -> io::Result<Self> {
+        require(max_records >= limits.entries)?;
+        let volume = Arc::new(VolumeGuard::acquire(spec, mode)?);
+        let (index, plan) = match mode {
+            Mode::InitEmpty => (Index::open(&volume, mode, false)?, Plan::default()),
+            Mode::OpenExisting => {
+                let inspect = Index::open(&volume, mode, true)?;
+                let preview = inspect.inspect(&volume, max_records, &allowed)?;
+                let high = inspect.high;
+                drop(inspect);
+                let index = Index::open(&volume, mode, false)?;
+                require(
+                    index.high == high && index.inspect(&volume, max_records, &allowed)? == preview,
+                )?;
+                (index, preview)
+            }
+        };
+        let mut c = Self::empty(index, volume, limits)?;
+        c.files = plan.files;
+        for r in c.files.values() {
+            let stage = match r.state {
+                State::Writing => Stage::Writing,
+                State::Live => Stage::Used,
+                State::Retiring => Stage::Deleting,
+            };
+            c.ledger.insert(r.id, stage, Space::file(r.charge))?;
+            if r.state != State::Retiring {
+                require(c.current.insert(r.key.clone(), r.id).is_none())?;
+            }
+        }
+        let mut ids: Vec<_> = c.files.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids.iter().copied().filter(|i| plan.retire.contains(i)) {
+            c.recover_delete(id)?;
+        }
+        for id in ids {
+            if c.ledger.total().fits(limits.pages) && c.files.len() <= limits.entries {
+                break;
+            }
+            if c.files.contains_key(&id) {
+                c.recover_delete(id)?;
+            }
+        }
+        require(limits.margin.fits(c.volume.free()?))?;
+        let verified = c.index.inspect(&c.volume, max_records, &allowed)?;
+        require(
+            verified.retire.is_empty()
+                && verified.files == c.files
+                && c.ledger.total().fits(limits.pages)
+                && c.files.len() <= limits.entries,
+        )?;
+        {
+            let mut view = c.catalog.lock();
+            for r in c.files.values() {
+                c.clock.track(r.id);
+                require(view.insert(r.key.clone(), Entry::new(r.clone())).is_none())?;
+            }
+        }
+        Ok(c)
+    }
+    fn recover_delete(&mut self, id: u64) -> io::Result<()> {
+        self.retire(id)?;
+        let r = self.reclaimable(id).ok_or_else(invalid)?;
+        let done = self.volume.remove(&r)?;
+        self.release(done)
+    }
+}
+
+#[cfg(test)]
+mod replay {
+    use super::super::{ledger::quota, record::specimen, volume::fixture};
+    use super::*;
+    #[test]
+    fn startup_repairs_are_idempotent() -> io::Result<()> {
+        for phase in 0..6 {
+            let (_tmp, s) = fixture();
+            let mut c = Coordinator::recover(s.clone(), Mode::InitEmpty, quota(), 64, |_| true)?;
+            let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+            if phase > 0 {
+                let staged = c.volume.stage(r.clone(), b"abc")?;
+                if phase > 1 {
+                    c.publish(staged, || true)?;
+                }
+                if phase == 3 {
+                    c.retire(r.id)?;
+                }
+                if phase == 4 {
+                    std::fs::remove_file(c.volume.pages.join(r.name(false)))?;
+                }
+            }
+            drop(c);
+            for _ in 0..2 {
+                let c = Coordinator::recover(s.clone(), Mode::OpenExisting, quota(), 64, |_| {
+                    phase != 5
+                })?;
+                let n = usize::from(phase == 2);
+                assert_eq!(c.files.len(), n);
+                assert_eq!(c.catalog.lock().len(), n);
+                assert_eq!(c.ledger.total().inodes, n as u64);
+                assert_eq!(c.volume.pages.read_dir()?.count(), n);
+                assert_eq!(c.index.high, r.id);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn shrinking_quota_precedes_ready() -> io::Result<()> {
+        let (_tmp, s) = fixture();
+        let mut c = Coordinator::recover(s.clone(), Mode::InitEmpty, quota(), 64, |_| true)?;
+        let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+        let staged = c.volume.stage(r, b"abc")?;
+        c.publish(staged, || true)?;
+        drop(c);
+        let mut small = quota();
+        small.pages.bytes = 1;
+        let c = Coordinator::recover(s, Mode::OpenExisting, small, 64, |_| true)?;
+        assert!(c.files.is_empty());
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::super::{coordinator::fixture, record::specimen};

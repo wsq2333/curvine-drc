@@ -38,6 +38,15 @@ pub struct VolumeGuard {
     mount: u64,
 }
 
+// Release the advisory lock on the last guard, even when another thread
+// spawned a child that has not closed its inherited descriptors at exec yet.
+// The coordinator drops its DB first and each physical job owns a guard.
+impl Drop for VolumeGuard {
+    fn drop(&mut self) {
+        let _ = self.root.unlock();
+    }
+}
+
 fn mount_id(f: &File) -> io::Result<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
     info.lines()
@@ -217,8 +226,11 @@ mod tests {
         assert!(
             child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed")
         );
+        // Model a transient inherited descriptor independently of fork timing.
+        let inherited = g.root.try_clone().unwrap();
         drop(g);
         VolumeGuard::acquire(s.clone(), Mode::OpenExisting).unwrap();
+        drop(inherited);
         let mut wrong = s.clone();
         wrong.id += 1;
         assert!(VolumeGuard::acquire(wrong, Mode::OpenExisting).is_err());
