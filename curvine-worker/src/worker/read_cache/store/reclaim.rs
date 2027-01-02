@@ -5,7 +5,7 @@
 use super::{
     coordinator::Coordinator,
     index::{file_key, META},
-    ledger::Stage,
+    ledger::{Space, Stage},
     record::{Owner, Record, State},
     require,
     volume::VolumeGuard,
@@ -23,12 +23,14 @@ pub(super) struct Deletes {
     next: u64,
     due: BTreeSet<(Instant, u64, u64)>,
     items: HashMap<u64, Retry>,
+    pub expected: Space,
 }
 
 struct Retry {
     ticket: u64,
     due: Option<Instant>,
     failures: u32,
+    projected: u64,
 }
 impl Deletes {
     pub fn enqueue(&mut self, id: u64, now: Instant) -> io::Result<()> {
@@ -44,9 +46,23 @@ impl Deletes {
                 ticket: self.next,
                 due: Some(due),
                 failures,
+                projected: 0,
             },
         );
         Ok(())
+    }
+    // A projection can suppress excessive eviction. It never changes the ledger.
+    pub fn project(&mut self, id: u64, bytes: u64) {
+        let item = self.items.get_mut(&id).expect("registered retirement");
+        if item.projected != 0 {
+            self.expected.bytes -= item.projected;
+            self.expected.inodes -= 1;
+        }
+        item.projected = bytes;
+        if bytes != 0 {
+            self.expected.bytes += bytes;
+            self.expected.inodes += 1;
+        }
     }
     fn take(&mut self, now: Instant) -> Option<(u64, u64)> {
         let &(at, ticket, id) = self.due.first()?;
@@ -64,6 +80,7 @@ impl Deletes {
     }
     pub fn defer(&mut self, id: u64, ticket: u64, now: Instant, failed: bool) -> io::Result<()> {
         require(self.running(id, ticket))?;
+        self.project(id, 0);
         let mut failures = self.items[&id].failures;
         let delay = if failed {
             let secs = (1u64 << failures).min(30);
@@ -79,6 +96,9 @@ impl Deletes {
         )
     }
     fn forget(&mut self, id: u64) {
+        if self.items.contains_key(&id) {
+            self.project(id, 0);
+        }
         if let Some(item) = self.items.remove(&id) {
             if let Some(at) = item.due {
                 self.due.remove(&(at, item.ticket, id));
@@ -135,6 +155,7 @@ impl Coordinator {
                 break;
             };
             if let Some(r) = self.reclaimable(id) {
+                self.deletes.project(id, r.record.charge);
                 return Ok(Some((r, ticket)));
             }
             self.deletes.defer(id, ticket, now, false)?;
@@ -171,6 +192,7 @@ impl Coordinator {
         self.owners.remove(&id);
         self.retired.remove(&id);
         self.deletes.forget(id);
+        self.clock.refunded(id);
         #[cfg(feature = "drc-test-support")]
         self.volume.probe.reclaimed.notify_one();
         Ok(())

@@ -276,10 +276,8 @@ impl Driver {
         if let Some(id) = id {
             self.c.retire(id)?;
         }
+        self.c.sweep(32)?;
         if self.removing.is_none() {
-            if self.c.ledger.buckets[super::ledger::Stage::Deleting as usize].inodes == 0 {
-                self.c.sweep(32)?;
-            }
             let now = Instant::now();
             if let Some((r, ticket)) = self.c.next_delete(now)? {
                 let volume = self.c.volume.clone();

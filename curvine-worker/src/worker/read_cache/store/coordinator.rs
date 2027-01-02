@@ -300,6 +300,9 @@ impl Coordinator {
         }
         self.files.insert(id, r);
         self.deletes.enqueue(id, std::time::Instant::now())?;
+        if let Some(task) = self.reclaimable(id) {
+            self.deletes.project(id, task.record.charge);
+        }
         Ok(true)
     }
 }

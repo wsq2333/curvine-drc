@@ -15,9 +15,13 @@ pub(super) struct Clock {
     slots: BTreeSet<u64>,
     hand: u64,
     paused: bool,
+    outstanding: BTreeSet<u64>,
 }
 
 impl Clock {
+    pub fn refunded(&mut self, id: u64) {
+        self.outstanding.remove(&id);
+    }
     pub fn track(&mut self, id: u64) {
         self.slots.insert(id);
     }
@@ -47,18 +51,31 @@ impl Clock {
 }
 
 impl Coordinator {
-    pub fn pressured(&mut self) -> bool {
-        let total = self.ledger.total();
+    fn limits(&self) -> Space {
         let mut limit = self.ledger.limits.pages;
         limit.inodes = limit.inodes.min(self.ledger.limits.entries as u64);
-        self.clock.pressure(total, limit)
+        limit
+    }
+    pub fn pressured(&mut self) -> bool {
+        self.clock.pressure(self.ledger.total(), self.limits())
+    }
+    fn should_evict(&mut self) -> bool {
+        if !self.pressured() {
+            return false;
+        }
+        let used = self.ledger.total();
+        let limit = self.limits();
+        let pending = self.deletes.expected;
+        let above = |n: u64, d: u64| u128::from(n) * 100 > u128::from(d) * 75;
+        above(used.bytes - pending.bytes, limit.bytes)
+            || above(used.inodes - pending.inodes, limit.inodes)
     }
     pub fn sweep(&mut self, max: usize) -> io::Result<usize> {
-        let mut count = 0;
-        for _ in 0..max.min(self.clock.slots.len()) {
-            if !self.pressured() {
-                break;
-            }
+        if self.clock.outstanding.len() >= self.ledger.limits.entries.min(4) || !self.should_evict()
+        {
+            return Ok(0);
+        }
+        for _ in 0..max.min(32).min(self.clock.slots.len()) {
             let Some(id) = self.clock.next() else { break };
             let Some(r) = self.files.get(&id) else {
                 continue;
@@ -70,12 +87,11 @@ impl Coordinator {
                 std::sync::Arc::strong_count(e) == 1 && !e.recent.swap(false, Ordering::Relaxed)
             };
             if victim && self.retire(id)? {
-                count += 1;
-                // Do not retire an entire volume while the first unlink is pending.
-                break;
+                self.clock.outstanding.insert(id);
+                return Ok(1);
             }
         }
-        Ok(count)
+        Ok(0)
     }
 }
 
@@ -109,6 +125,48 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn delayed_refunds_bound_eviction() -> io::Result<()> {
+        use curvine_model::read_cache::{ObjectKey, RouteKey};
+        let (_tmp, mut c) = fixture();
+        for i in 0..6 {
+            let key = ObjectKey::new(
+                RouteKey::new("c", 1, "d", &format!("p{i}")).unwrap(),
+                1,
+                &"a".repeat(32),
+                "\"e\"",
+                3,
+            )
+            .unwrap()
+            .page(1 << 20, 0)
+            .unwrap();
+            let r = c.begin(key, b"abc")?.unwrap();
+            let st = c.stage(r, b"abc")?;
+            c.publish(st, || true)?;
+        }
+        c.ledger.limits.pages.inodes = 6;
+        assert_eq!(c.sweep(32)?, 0);
+        for count in 1..=4 {
+            assert_eq!(c.sweep(32)?, 1);
+            assert_eq!(c.clock.outstanding.len(), count);
+            assert_eq!(c.deletes.expected, Space::file(4096));
+            let now = std::time::Instant::now();
+            let (job, ticket) = c.next_delete(now)?.unwrap();
+            c.deletes.defer(job.record.id, ticket, now, true)?;
+            assert_eq!(c.deletes.expected, Space::default());
+            assert_eq!(c.ledger.total().inodes, 6);
+        }
+        assert_eq!(c.sweep(32)?, 0);
+        assert_eq!(c.catalog.lock().len(), 2);
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Some((job, _)) = c.next_delete(now)? {
+            let proof = c.volume.remove(&job)?;
+            c.release(proof)?;
+        }
+        assert_eq!(c.ledger.total().inodes, 2);
+        assert!(c.clock.outstanding.is_empty() && !c.pressured());
+        Ok(())
     }
     #[test]
     fn clock_skips_pinned_and_recent_pages() -> io::Result<()> {
