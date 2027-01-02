@@ -55,6 +55,8 @@ pub struct Faults {
 }
 
 pub struct Service {
+    #[cfg(target_os = "linux")]
+    storage: Option<Arc<super::store::Storage>>,
     #[cfg(feature = "drc-test-support")]
     pub faults: Faults,
     pub(crate) budget: Arc<Budget>,
@@ -126,9 +128,82 @@ impl Service {
             partitions,
             #[cfg(feature = "drc-test-support")]
             faults: Faults::default(),
+            #[cfg(target_os = "linux")]
+            storage: None,
             live: AtomicBool::new(true),
             stop: tokio::sync::watch::channel(false).0,
         })
+    }
+
+    /// Consumes a fresh service. Run on the startup thread before accepting
+    /// connections. Recovery performs synchronous filesystem checks.
+    #[cfg(target_os = "linux")]
+    pub fn with_storage(mut self, opts: super::store::StoreOptions) -> std::io::Result<Self> {
+        let fail = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let Peer::Worker { cluster, id, .. } = &self.worker else {
+            return Err(fail());
+        };
+        if !self.active()
+            || self.storage.is_some()
+            || opts.volume.worker != *id
+            || opts.volume.cluster != *cluster
+        {
+            return Err(fail());
+        }
+        let mut grants = vec![];
+        for p in &self.partitions {
+            let size = p.mount.binding.page_size;
+            let minimum = opts
+                .limits
+                .retained_bytes
+                .checked_add(2 * size as usize)
+                .ok_or_else(fail)?;
+            if !self.budget.bytes.can_fit(minimum) {
+                return Err(fail());
+            }
+            let until = p
+                .mount
+                .grants
+                .iter()
+                .map(|g| g.expires)
+                .max()
+                .ok_or_else(fail)?;
+            if until <= Instant::now() {
+                return Err(fail());
+            }
+            grants.push((p.mount.source.clone(), size, until));
+        }
+        let storage = super::store::Storage::open(
+            opts,
+            Arc::new(move |k| {
+                let o = k.object();
+                grants.iter().any(|(source, size, until)| {
+                    if Instant::now() >= *until {
+                        return false;
+                    }
+                    let number = k.range().start / u64::from(*size);
+                    source
+                        .mount()
+                        .object(o.route(), o.length(), o.etag())
+                        .and_then(|obj| obj.page(*size, number))
+                        .as_ref()
+                        == Some(k)
+                })
+            }),
+        )?;
+        for p in &mut self.partitions {
+            p.pages.attach(storage.clone());
+        }
+        self.storage = Some(storage);
+        Ok(self)
+    }
+
+    fn storage_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = &self.storage {
+            return s.ready();
+        }
+        true
     }
 
     pub fn budget(&self) -> &Arc<Budget> {
@@ -138,7 +213,7 @@ impl Service {
         &self.worker
     }
     pub fn active(&self) -> bool {
-        self.live.load(Ordering::Acquire)
+        self.live.load(Ordering::Acquire) && self.storage_ready()
     }
     pub fn partition(&self, b: &Binding) -> Option<&Partition> {
         self.partitions.iter().find(|p| &p.mount.binding == b)
@@ -245,10 +320,25 @@ impl Service {
     }
 
     pub async fn shutdown(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(s) = &self.storage {
+            s.stop();
+        }
         self.live.store(false, Ordering::Release);
         self.stop.send_replace(true);
         for p in &self.partitions {
             tokio::join!(p.stats.shutdown(), p.pages.shutdown());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(s) = &self.storage {
+            self.stop.closed().await;
+            let s = s.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || s.drain()).await,
+                Ok(Ok(()))
+            ) {
+                log::error!("DRC storage failed to drain cleanly");
+            }
         }
     }
 }
@@ -261,6 +351,9 @@ pub(super) mod tests {
     use curvine_model::{MountInfo, Provider};
 
     pub fn service(worker: Peer) -> (Service, Binding) {
+        service_with_budget(worker, fixture())
+    }
+    pub fn service_with_budget(worker: Peer, budget: Arc<Budget>) -> (Service, Binding) {
         let m = MountInfo {
             cv_path: "/cache".into(),
             ufs_path: "oss://bucket/root".into(),
@@ -297,7 +390,7 @@ pub(super) mod tests {
             }],
         };
         (
-            Service::new(worker, 1, vec![mount], fixture(), ttl, ttl).unwrap(),
+            Service::new(worker, 1, vec![mount], budget, ttl, ttl).unwrap(),
             binding,
         )
     }

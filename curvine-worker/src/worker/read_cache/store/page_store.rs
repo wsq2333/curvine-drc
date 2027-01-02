@@ -9,7 +9,7 @@ use super::{
 };
 use std::{
     ffi::CString,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::AsRawFd,
@@ -147,7 +147,7 @@ mod tests {
         let r = c.begin(specimen(1).key, b"abc")?.unwrap();
         assert!(c.volume.stage(r.clone(), b"bad").is_err());
         assert!(!c.volume.pages.join(r.name(false)).exists());
-        fs::write(c.volume.pages.join(r.name(true)), b"x")?;
+        std::fs::write(c.volume.pages.join(r.name(true)), b"x")?;
         assert!(c.volume.verify(&r, true).is_err());
         Ok(())
     }

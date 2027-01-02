@@ -22,6 +22,10 @@ impl Drop for Charge {
 }
 
 impl Usage {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_fit(&self, amount: usize) -> bool {
+        amount <= self.limit
+    }
     pub fn new(limit: usize) -> Self {
         Self {
             count: Arc::default(),

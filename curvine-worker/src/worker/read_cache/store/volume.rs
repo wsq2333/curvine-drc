@@ -22,7 +22,7 @@ pub struct VolumeSpec {
     pub device: u64,
     pub public_devices: Vec<u64>,
     pub unit: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "drc-test-support"))]
     pub simulated: bool,
 }
 #[derive(Clone, Copy)]
@@ -88,11 +88,19 @@ impl VolumeGuard {
                 && m.dev() == spec.device,
         )?;
         let mount = mount_id(&root)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "drc-test-support"))]
         let simulated = spec.simulated;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "drc-test-support")))]
         let simulated = false;
         if !simulated {
+            let mut fs = std::mem::MaybeUninit::uninit();
+            // SAFETY: valid root descriptor and writable statfs output.
+            if unsafe { libc::fstatfs(root.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the syscall initialized fs on success.
+            let fs = unsafe { fs.assume_init() };
+            require(fs.f_type == libc::EXT4_SUPER_MAGIC)?;
             require(
                 p.parent().ok_or_else(invalid)?.metadata()?.dev() != m.dev()
                     && m.blksize() == spec.unit,

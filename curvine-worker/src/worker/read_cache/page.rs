@@ -60,7 +60,7 @@ impl Pages {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn attach(&mut self, store: Arc<dyn Visible>) {
         self.visible = store;
     }
