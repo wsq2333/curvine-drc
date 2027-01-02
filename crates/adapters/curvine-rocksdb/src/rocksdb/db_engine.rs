@@ -31,6 +31,50 @@ pub struct DBEngine {
 }
 
 impl DBEngine {
+    /// Open exactly the supplied column families. Never bootstrap missing state
+    /// or recover past damaged WAL records. Callers own directory exclusion.
+    pub fn open_existing_strict(
+        conf: DBConf,
+        read_only: bool,
+        max_files: i32,
+    ) -> CommonResult<Self> {
+        if max_files < 32 || conf.disable_wal {
+            return err_box!("strict open requires WAL and a finite file budget");
+        }
+        let mut present = Self::list_cf(&conf.data_dir)?;
+        let mut expected = conf.family_list.clone();
+        present.sort();
+        expected.sort();
+        if present != expected {
+            return err_box!("unexpected RocksDB column families");
+        }
+        let mut opts = conf.create_db_opts();
+        opts.create_if_missing(false);
+        opts.create_missing_column_families(false);
+        opts.set_max_open_files(max_files);
+        opts.set_paranoid_checks(true);
+        opts.set_wal_recovery_mode(DBRecoveryMode::AbsoluteConsistency);
+        let db = if read_only {
+            try_err!(DB::open_cf_for_read_only(
+                &opts,
+                &conf.data_dir,
+                expected,
+                false
+            ))
+        } else {
+            try_err!(DB::open_cf_with_opts(
+                &opts,
+                &conf.data_dir,
+                conf.get_cf_with_opts()
+            ))
+        };
+        Ok(Self {
+            db,
+            write_opt: conf.create_write_opt(),
+            conf,
+        })
+    }
+
     pub fn new(conf: DBConf, format: bool) -> CommonResult<Self> {
         // Do you need to retry formatting? If format is true, the directory will be deleted.
         Self::format(format, &conf)?;

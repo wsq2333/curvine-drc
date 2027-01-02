@@ -236,3 +236,24 @@ fn test_rocksdb_prefix_delete_range_operation() -> CommonResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn strict_reopen_never_creates_missing_state() -> CommonResult<()> {
+    let root = std::env::temp_dir().join(Utils::uuid());
+    let conf = || DBConf::new(root.to_str().unwrap());
+    for ro in [true, false] {
+        assert!(DBEngine::open_existing_strict(conf(), ro, 64).is_err());
+        assert!(!root.exists());
+    }
+    DBEngine::new(conf(), false)?.put(b"k", b"v")?;
+    for ro in [true, false] {
+        assert!(DBEngine::open_existing_strict(conf().add_cf("absent"), ro, 64).is_err());
+        let db = DBEngine::open_existing_strict(conf(), ro, 64)?;
+        assert_eq!(db.get(b"k")?.as_deref(), Some(b"v".as_slice()));
+        assert!(db.cf("absent").is_err());
+    }
+    DBEngine::new(conf().add_cf("other"), false)?;
+    assert!(DBEngine::open_existing_strict(conf(), true, 64).is_err());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
