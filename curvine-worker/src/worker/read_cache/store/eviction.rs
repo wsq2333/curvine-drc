@@ -8,17 +8,34 @@ use std::{
     io,
     ops::Bound::{Excluded, Unbounded},
     sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy)]
+struct NeedSpace {
+    bytes: u64,
+    until: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct Clock {
     slots: BTreeSet<u64>,
     hand: u64,
     paused: bool,
+    need: Option<NeedSpace>,
     outstanding: BTreeSet<u64>,
 }
 
 impl Clock {
+    // This is a bounded hint only. No page, generation, or reservation is retained.
+    pub fn request(&mut self, bytes: u64, until: Instant, now: Instant) {
+        if now < until && self.need.is_none_or(|n| n.until <= now) {
+            self.need = Some(NeedSpace {
+                bytes,
+                until: until.min(now + Duration::from_secs(1)),
+            });
+        }
+    }
     pub fn refunded(&mut self, id: u64) {
         self.outstanding.remove(&id);
     }
@@ -59,19 +76,51 @@ impl Coordinator {
     pub fn pressured(&mut self) -> bool {
         self.clock.pressure(self.ledger.total(), self.limits())
     }
-    fn should_evict(&mut self) -> bool {
-        if !self.pressured() {
-            return false;
-        }
+    fn should_evict(&mut self, now: Instant) -> io::Result<bool> {
+        let high = self.pressured();
         let used = self.ledger.total();
         let limit = self.limits();
         let pending = self.deletes.expected;
-        let above = |n: u64, d: u64| u128::from(n) * 100 > u128::from(d) * 75;
-        above(used.bytes - pending.bytes, limit.bytes)
-            || above(used.inodes - pending.inodes, limit.inodes)
+        if high {
+            self.clock.need = None;
+            let above = |n: u64, d: u64| u128::from(n) * 100 > u128::from(d) * 75;
+            return Ok(above(used.bytes - pending.bytes, limit.bytes)
+                || above(used.inodes - pending.inodes, limit.inodes));
+        }
+        let Some(need) = self.clock.need else {
+            return Ok(false);
+        };
+        if now >= need.until || self.clock.slots.is_empty() {
+            self.clock.need = None;
+            return Ok(false);
+        }
+        // Recheck physical free space before retiring any more files.
+        let next = self.index.high.checked_add(1).ok_or_else(super::invalid)?;
+        if self.ledger.admit(next, need.bytes, self.volume.free()?)
+            != Err(super::ledger::Refusal::Quota)
+        {
+            self.clock.need = None;
+            return Ok(false);
+        }
+        let deficit = Space {
+            bytes: need
+                .bytes
+                .saturating_sub(limit.bytes.saturating_sub(used.bytes)),
+            inodes: u64::from(used.inodes >= limit.inodes),
+        };
+        let live = self.ledger.buckets[super::ledger::Stage::Used as usize];
+        let deleting = self.ledger.buckets[super::ledger::Stage::Deleting as usize];
+        if deficit.bytes > live.bytes + deleting.bytes
+            || deficit.inodes > live.inodes + deleting.inodes
+        {
+            self.clock.need = None;
+            return Ok(false);
+        }
+        Ok(!deficit.fits(pending))
     }
     pub fn sweep(&mut self, max: usize) -> io::Result<usize> {
-        if self.clock.outstanding.len() >= self.ledger.limits.entries.min(4) || !self.should_evict()
+        if !self.should_evict(Instant::now())?
+            || self.clock.outstanding.len() >= self.ledger.limits.entries.min(4)
         {
             return Ok(0);
         }
@@ -125,6 +174,66 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn demand_expires_without_refresh_or_double_eviction() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+        let stage = c.stage(r, b"abc")?;
+        c.publish(stage, || true)?;
+        c.ledger.limits.pages.bytes = 8191;
+        let now = Instant::now();
+        c.clock.request(4096, now + Duration::from_secs(5), now);
+        c.clock.request(
+            8192,
+            now + Duration::from_secs(6),
+            now + Duration::from_millis(500),
+        );
+        assert!(c.should_evict(now)?);
+        assert!(!c.should_evict(now + Duration::from_secs(1))?);
+        assert!(c.clock.need.is_none());
+        c.clock.request(8192, now + Duration::from_secs(1), now);
+        assert!(!c.should_evict(now)?);
+        c.clock.request(4096, now + Duration::from_secs(1), now);
+        c.ledger.limits.margin.bytes = c.volume.free()?.bytes;
+        assert!(!c.should_evict(now)?);
+        assert_eq!(c.catalog.lock().len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn pending_deletion_only_offsets_projection() -> io::Result<()> {
+        use curvine_model::read_cache::{ObjectKey, RouteKey};
+        let (_tmp, mut c) = fixture();
+        for name in ["a", "b"] {
+            let key = ObjectKey::new(
+                RouteKey::new("c", 1, "d", name).unwrap(),
+                1,
+                &"a".repeat(32),
+                "\"e\"",
+                3,
+            )
+            .unwrap()
+            .page(1 << 20, 0)
+            .unwrap();
+            let r = c.begin(key, b"abc")?.unwrap();
+            let st = c.stage(r, b"abc")?;
+            c.publish(st, || true)?;
+        }
+        c.ledger.limits.pages.bytes = 12287;
+        let key = specimen(1).key;
+        assert!(c.begin(key.clone(), b"abc")?.is_none());
+        assert_eq!(c.sweep(32)?, 0);
+        assert_eq!(c.sweep(32)?, 1);
+        assert_eq!(c.sweep(32)?, 0);
+        assert!(c.begin(key.clone(), b"abc")?.is_none());
+        assert_eq!(c.ledger.total().bytes, 8192);
+        let (r, _) = c.next_delete(Instant::now())?.unwrap();
+        let proof = c.volume.remove(&r)?;
+        c.release(proof)?;
+        assert_eq!(c.sweep(32)?, 0);
+        assert!(c.clock.need.is_none());
+        assert!(c.begin(key, b"abc")?.is_some());
+        Ok(())
     }
     #[test]
     fn delayed_refunds_bound_eviction() -> io::Result<()> {

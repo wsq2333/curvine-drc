@@ -77,7 +77,20 @@ impl Coordinator {
 
     /// A sequence number identifies both the file and its single-use writer.
     /// The volume id is implicit in the database and explicit in the page header.
+    #[cfg(any(test, feature = "drc-test-support"))]
     pub fn begin(&mut self, key: PageKey, bytes: &[u8]) -> io::Result<Option<Record>> {
+        self.begin_until(
+            key,
+            bytes,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+    }
+    pub fn begin_until(
+        &mut self,
+        key: PageKey,
+        bytes: &[u8],
+        until: std::time::Instant,
+    ) -> io::Result<Option<Record>> {
         self.ensure()?;
         if self.pressured() || self.current.contains_key(&key) {
             return Ok(None);
@@ -100,11 +113,11 @@ impl Coordinator {
             .map_err(io::Error::other)?;
         w.put_cf(META, SEQ, seal(id.to_be_bytes().to_vec()))
             .map_err(io::Error::other)?;
-        if self
-            .ledger
-            .reserve(id, rec.charge, self.volume.free()?)
-            .is_err()
-        {
+        if let Err(reason) = self.ledger.reserve(id, rec.charge, self.volume.free()?) {
+            if reason == super::ledger::Refusal::Quota {
+                self.clock
+                    .request(rec.charge, until, std::time::Instant::now());
+            }
             return Ok(None);
         }
 

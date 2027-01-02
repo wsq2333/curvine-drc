@@ -24,7 +24,7 @@ fn scratch() -> tempfile::TempDir {
     tmp
 }
 async fn rig_on(tmp: &tempfile::TempDir, origin: Origin, restart: bool, dual: bool) -> Rig {
-    rig_with_quota(tmp, origin, restart, dual, 128).await
+    rig_with_quota(tmp, origin, restart, dual, 128, 64 << 20).await
 }
 async fn rig_with_quota(
     tmp: &tempfile::TempDir,
@@ -32,6 +32,7 @@ async fn rig_with_quota(
     restart: bool,
     dual: bool,
     inodes: u64,
+    bytes: u64,
 ) -> Rig {
     let root = tmp.path().canonicalize().unwrap();
     Rig::configured(
@@ -60,10 +61,7 @@ async fn rig_with_quota(
                     Mode::InitEmpty
                 },
                 quota: Quota {
-                    pages: Space {
-                        bytes: 64 << 20,
-                        inodes,
-                    },
+                    pages: Space { bytes, inodes },
                     margin: Space {
                         bytes: 1 << 20,
                         inodes: 16,
@@ -311,7 +309,7 @@ async fn cold_objects_hot_attributes_and_reauthorization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn eviction_skips_pinned_generation() {
     let tmp = scratch();
-    let r = rig_with_quota(&tmp, Origin::start().await, false, false, 4).await;
+    let r = rig_with_quota(&tmp, Origin::start().await, false, false, 4, 64 << 20).await;
     for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
         assert_byte(&r, name, 2).await;
         settled(&r, i + 1).await;
@@ -506,5 +504,35 @@ async fn shutdown_during_verified_delivery() {
     svc.faults.drain.notify_one();
     stop.await.unwrap();
     assert!(rejected.unwrap().unwrap());
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn small_volume_replaces_cold_page_on_demand() {
+    let tmp = scratch();
+    let rig = rig_with_quota(&tmp, Origin::start().await, false, false, 128, 8 << 20).await;
+    let p = rig.nodes[0].svc.probe().unwrap();
+    assert_byte(&rig, "stable", 0).await;
+    settled(&rig, 1).await;
+    let page = std::fs::read_dir(tmp.path().join("pages"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let charge = page.metadata().unwrap().blocks() * 512;
+    assert_eq!(2 * charge - (8 << 20), 8192);
+    assert_byte(&rig, "trace", 3).await;
+    timeout_at(deadline(), p.reclaimed.notified())
+        .await
+        .unwrap();
+    settled(&rig, 1).await;
+    assert!(!page.path().exists());
+    assert_eq!(rig.origin.seen.lock().unwrap().ranges.len(), 2);
+    assert_byte(&rig, "trace", 4).await;
+    settled(&rig, 2).await;
+    rig.origin.seen.lock().unwrap().deny_get = true;
+    assert_byte(&rig, "trace", 5).await;
+    assert_eq!(rig.origin.seen.lock().unwrap().ranges.len(), 3);
+    assert_eq!(p.disk_reads.load(Acquire), 1);
     rig.close().await;
 }

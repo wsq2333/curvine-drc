@@ -158,7 +158,7 @@ impl Driver {
         {
             return Ok(());
         }
-        let Some(r) = self.c.begin(f.key, &f.bytes)? else {
+        let Some(r) = self.c.begin_until(f.key, &f.bytes, f.until)? else {
             return Ok(());
         };
         let id = r.id;
