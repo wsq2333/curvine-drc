@@ -100,7 +100,11 @@ impl Coordinator {
             .map_err(io::Error::other)?;
         w.put_cf(META, SEQ, seal(id.to_be_bytes().to_vec()))
             .map_err(io::Error::other)?;
-        if !self.ledger.reserve(id, rec.charge, self.volume.free()?) {
+        if self
+            .ledger
+            .reserve(id, rec.charge, self.volume.free()?)
+            .is_err()
+        {
             return Ok(None);
         }
 
@@ -377,6 +381,17 @@ pub(super) fn fixture() -> (tempfile::TempDir, Coordinator) {
 mod tests {
     use super::super::record::specimen;
     use super::*;
+    #[test]
+    fn refusal_never_allocates_a_generation() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        c.ledger.limits.pages.bytes = 1;
+        assert!(c.begin(specimen(1).key, b"abc")?.is_none());
+        assert_eq!(c.index.high, 0);
+        assert!(c.index.db.get(file_key(1)).unwrap().is_none());
+        assert!(c.current.is_empty() && c.files.is_empty());
+        assert_eq!(c.ledger.total().inodes, 0);
+        Ok(())
+    }
     #[test]
     fn intent_precedes_creation() -> io::Result<()> {
         let (_tmp, mut c) = fixture();

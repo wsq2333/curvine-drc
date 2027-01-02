@@ -39,6 +39,15 @@ pub(super) enum Stage {
     Deleting,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Refusal {
+    Invalid,
+    Oversize,
+    Overflow,
+    Physical,
+    Quota,
+}
+
 pub(super) struct Ledger {
     pub limits: Quota,
     pub buckets: [Space; 4],
@@ -93,7 +102,11 @@ impl Ledger {
             .try_fold(Space::default(), Space::add)
             .expect("checked when inserted")
     }
-    pub fn reserve(&mut self, id: u64, bytes: u64, available: Space) -> bool {
+    pub fn admit(&self, id: u64, bytes: u64, available: Space) -> Result<Space, Refusal> {
+        if id == 0 || bytes == 0 || self.items.contains_key(&id) {
+            return Err(Refusal::Invalid);
+        }
+
         let charge = Space::file(bytes);
         // Outstanding writes may not yet be reflected by the free-space sample.
         let pending = self.buckets[Stage::Reserved as usize]
@@ -101,20 +114,24 @@ impl Ledger {
             // A timed-out writer can still allocate after retirement.
             .and_then(|v| v.add(self.buckets[Stage::Deleting as usize]))
             .and_then(|v| v.add(charge))
-            .and_then(|v| v.add(self.limits.margin));
-        if id == 0
-            || bytes == 0
-            || self.items.contains_key(&id)
-            || self.items.len() >= self.limits.entries
-            || !pending.is_some_and(|v| v.fits(available))
-            || !self
-                .total()
-                .add(charge)
-                .is_some_and(|v| v.fits(self.limits.pages))
-        {
-            return false;
+            .and_then(|v| v.add(self.limits.margin))
+            .ok_or(Refusal::Overflow)?;
+        let total = self.total().add(charge).ok_or(Refusal::Overflow)?;
+        if !charge.fits(self.limits.pages) {
+            return Err(Refusal::Oversize);
         }
-        self.insert(id, Stage::Reserved, charge).is_ok()
+        if !pending.fits(available) {
+            return Err(Refusal::Physical);
+        }
+        if self.items.len() >= self.limits.entries || !total.fits(self.limits.pages) {
+            return Err(Refusal::Quota);
+        }
+        Ok(charge)
+    }
+    pub fn reserve(&mut self, id: u64, bytes: u64, available: Space) -> Result<(), Refusal> {
+        let charge = self.admit(id, bytes, available)?;
+        self.insert(id, Stage::Reserved, charge)
+            .map_err(|_| Refusal::Invalid)
     }
     pub fn insert(&mut self, id: u64, stage: Stage, c: Space) -> io::Result<()> {
         require(!self.items.contains_key(&id) && self.total().add(c).is_some())?;
@@ -176,18 +193,50 @@ mod tests {
             bytes: 1 << 24,
             inodes: 100,
         };
-        assert!(!l.reserve(1, u64::MAX, free));
-        assert!(!l.reserve(1, 4097, free));
-        assert!(!l.reserve(1, 4096, Space { inodes: 10, ..free }));
-        assert!(l.reserve(1, 4096, free));
+        assert_eq!(l.reserve(1, u64::MAX, free), Err(Refusal::Overflow));
+        assert_eq!(l.reserve(1, 4097, free), Err(Refusal::Oversize));
+        assert_eq!(
+            l.reserve(1, 4096, Space { inodes: 10, ..free }),
+            Err(Refusal::Physical)
+        );
+        l.reserve(1, 4096, free).unwrap();
         for (from, to) in [(Reserved, Writing), (Writing, Used), (Used, Deleting)] {
             l.change(1, from, Some(to)).unwrap();
-            assert!(!l.reserve(2, 1, free));
+            assert_eq!(l.reserve(2, 1, free), Err(Refusal::Quota));
             assert_eq!(l.total(), Space::file(4096));
         }
         l.change(1, Deleting, None).unwrap();
         assert!(l.change(1, Deleting, None).is_err());
         assert_eq!(l.total(), Space::default());
+    }
+    #[test]
+    fn refusal_has_no_side_effects() {
+        let free = Space {
+            bytes: 64 << 20,
+            inodes: 100,
+        };
+        let mut l = Ledger::new(quota()).unwrap();
+        assert_eq!(l.admit(0, 1, free), Err(Refusal::Invalid));
+        assert_eq!(l.admit(1, 0, free), Err(Refusal::Invalid));
+        l.reserve(1, 4096, free).unwrap();
+        let before = l.buckets;
+        assert_eq!(l.admit(1, 1, free), Err(Refusal::Invalid));
+        for dimension in 0..3 {
+            l.limits = quota();
+            match dimension {
+                0 => l.limits.pages.bytes = 8191,
+                1 => l.limits.pages.inodes = 1,
+                _ => l.limits.entries = 1,
+            }
+            assert_eq!(l.admit(2, 4096, Space::default()), Err(Refusal::Physical));
+            assert_eq!(l.reserve(2, 4096, free), Err(Refusal::Quota));
+            assert_eq!(l.buckets, before);
+            assert_eq!(l.items.len(), 1);
+        }
+        l.limits = quota();
+        l.limits.pages.bytes = 8192;
+        assert_eq!(l.admit(2, 4096, free), Ok(Space::file(4096)));
+        assert_eq!(l.buckets, before);
     }
     #[test]
     fn one_last_inode() {
@@ -208,7 +257,7 @@ mod tests {
                 .map(|i| {
                     scope.spawn({
                         let l = &ledger;
-                        move || l.lock().unwrap().reserve(i, 1, free)
+                        move || l.lock().unwrap().reserve(i, 1, free).is_ok()
                     })
                 })
                 .collect();
