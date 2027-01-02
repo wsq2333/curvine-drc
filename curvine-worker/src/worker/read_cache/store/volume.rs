@@ -33,7 +33,7 @@ pub enum Mode {
 
 pub struct VolumeGuard {
     pub spec: VolumeSpec,
-    root: File,
+    pub(super) root: File,
     pub pages: PathBuf,
     mount: u64,
 }
