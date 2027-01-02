@@ -66,6 +66,13 @@ pub struct Budget {
 }
 
 impl Budget {
+    pub fn local_page(&self, len: usize) -> Option<PageReservation> {
+        Some(PageReservation {
+            _get: None,
+            _scratch: None,
+            retained: self.bytes.reserve(len)?,
+        })
+    }
     pub fn new(l: Limits) -> Self {
         Self {
             connections: Usage::new(l.connections),
@@ -85,8 +92,8 @@ impl Budget {
             return None;
         }
         Some(PageReservation {
-            _get: self.gets.reserve(1)?,
-            _scratch: self.bytes.reserve(len)?,
+            _get: Some(self.gets.reserve(1)?),
+            _scratch: Some(self.bytes.reserve(len)?),
             retained: self.bytes.reserve(len)?,
         })
     }
@@ -107,8 +114,8 @@ impl Budget {
 }
 
 pub struct PageReservation {
-    _get: Charge,
-    _scratch: Charge,
+    _get: Option<Charge>,
+    _scratch: Option<Charge>,
     retained: Charge,
 }
 

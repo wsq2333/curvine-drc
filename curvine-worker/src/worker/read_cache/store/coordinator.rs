@@ -23,6 +23,7 @@ use std::{
 
 pub(super) struct Coordinator {
     pub catalog: Catalog,
+    pub retired: HashMap<u64, std::sync::Weak<Entry>>,
     pub index: Index,
     pub volume: Arc<VolumeGuard>,
     pub ledger: Ledger,
@@ -40,6 +41,7 @@ impl Coordinator {
             files: HashMap::new(),
             current: HashMap::new(),
             catalog: Catalog::default(),
+            retired: HashMap::new(),
             healthy: Arc::new(AtomicBool::new(true)),
         })
     }
@@ -193,7 +195,9 @@ impl Coordinator {
         self.persist(w)?;
         self.ledger.change(id, from, Some(Stage::Deleting))?;
         self.current.remove(&r.key);
-        self.catalog.lock().remove(&r.key);
+        if let Some(e) = self.catalog.lock().remove(&r.key) {
+            self.retired.insert(id, Arc::downgrade(&e));
+        }
         self.files.insert(id, r);
         Ok(true)
     }

@@ -26,5 +26,6 @@ mod coordinator;
 mod index;
 mod ledger;
 mod page_store;
+mod read;
 mod record;
 mod volume;
