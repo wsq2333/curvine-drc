@@ -61,6 +61,13 @@ impl Record {
         Ok(rec)
     }
 }
+
+impl Record {
+    pub fn file_size(&self) -> io::Result<u64> {
+        // Magic and version, volume id, record length, immutable Writing record, payload.
+        Ok(25 + self.encode()?.len() as u64 + self.len() as u64)
+    }
+}
 #[cfg(test)]
 pub(super) fn specimen(id: u64) -> Record {
     use curvine_model::read_cache::{ObjectKey, RouteKey};
