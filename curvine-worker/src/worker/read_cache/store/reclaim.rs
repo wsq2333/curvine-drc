@@ -11,7 +11,82 @@ use super::{
     volume::VolumeGuard,
 };
 use curvine_rocksdb::WriteBatch;
-use std::{io, os::fd::AsRawFd};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io,
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+pub(super) struct Deletes {
+    next: u64,
+    due: BTreeSet<(Instant, u64, u64)>,
+    items: HashMap<u64, Retry>,
+}
+
+struct Retry {
+    ticket: u64,
+    due: Option<Instant>,
+    failures: u32,
+}
+impl Deletes {
+    pub fn enqueue(&mut self, id: u64, now: Instant) -> io::Result<()> {
+        require(!self.items.contains_key(&id))?;
+        self.schedule(id, now, 0)
+    }
+    fn schedule(&mut self, id: u64, due: Instant, failures: u32) -> io::Result<()> {
+        self.next = self.next.checked_add(1).ok_or_else(super::invalid)?;
+        self.due.insert((due, self.next, id));
+        self.items.insert(
+            id,
+            Retry {
+                ticket: self.next,
+                due: Some(due),
+                failures,
+            },
+        );
+        Ok(())
+    }
+    fn take(&mut self, now: Instant) -> Option<(u64, u64)> {
+        let &(at, ticket, id) = self.due.first()?;
+        if at > now {
+            return None;
+        }
+        self.due.pop_first();
+        self.items.get_mut(&id).expect("queued deletion").due = None;
+        Some((id, ticket))
+    }
+    pub fn running(&self, id: u64, ticket: u64) -> bool {
+        self.items
+            .get(&id)
+            .is_some_and(|r| r.due.is_none() && r.ticket == ticket)
+    }
+    pub fn defer(&mut self, id: u64, ticket: u64, now: Instant, failed: bool) -> io::Result<()> {
+        require(self.running(id, ticket))?;
+        let mut failures = self.items[&id].failures;
+        let delay = if failed {
+            let secs = (1u64 << failures).min(30);
+            failures = (failures + 1).min(5);
+            Duration::from_secs(secs)
+        } else {
+            Duration::from_millis(10)
+        };
+        self.schedule(
+            id,
+            now.checked_add(delay).ok_or_else(super::invalid)?,
+            failures,
+        )
+    }
+    fn forget(&mut self, id: u64) {
+        if let Some(item) = self.items.remove(&id) {
+            if let Some(at) = item.due {
+                self.due.remove(&(at, item.ticket, id));
+            }
+        }
+    }
+}
+
 pub(super) struct Removal {
     pub record: Record,
     owner: Option<Owner>,
@@ -54,6 +129,18 @@ impl VolumeGuard {
 }
 
 impl Coordinator {
+    pub fn next_delete(&mut self, now: Instant) -> io::Result<Option<(Removal, u64)>> {
+        for _ in 0..32 {
+            let Some((id, ticket)) = self.deletes.take(now) else {
+                break;
+            };
+            if let Some(r) = self.reclaimable(id) {
+                return Ok(Some((r, ticket)));
+            }
+            self.deletes.defer(id, ticket, now, false)?;
+        }
+        Ok(None)
+    }
     pub fn reclaimable(&self, id: u64) -> Option<Removal> {
         if self.physical.contains(&id)
             || self.retired.get(&id).is_some_and(|w| w.strong_count() != 0)
@@ -83,6 +170,7 @@ impl Coordinator {
         self.files.remove(&id);
         self.owners.remove(&id);
         self.retired.remove(&id);
+        self.deletes.forget(id);
         #[cfg(feature = "drc-test-support")]
         self.volume.probe.reclaimed.notify_one();
         Ok(())
@@ -94,6 +182,66 @@ mod tests {
     use super::super::{coordinator::fixture, read::Pin, record::specimen};
     use super::*;
     use std::fs;
+    #[test]
+    fn backoff_is_per_generation() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        for _ in 0..2 {
+            let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+            c.retire(r.id)?;
+            assert!(!c.retire(r.id)?);
+        }
+        let mut now = Instant::now();
+        let (a, mut ticket) = c.next_delete(now)?.unwrap();
+        let id = a.record.id;
+        for (i, seconds) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            c.deletes.defer(id, ticket, now, true)?;
+            assert!(c.deletes.defer(id, ticket, now, true).is_err());
+            if i == 0 {
+                let (b, _) = c.next_delete(now)?.unwrap();
+                assert_ne!(b.record.id, id);
+                let proof = c.volume.remove(&b)?;
+                c.release(proof)?;
+            }
+            assert_eq!(c.ledger.total().inodes, 1);
+            now += Duration::from_secs(seconds);
+            assert!(c.next_delete(now - Duration::from_nanos(1))?.is_none());
+            let (same, new) = c.next_delete(now)?.unwrap();
+            assert_eq!(same.record.id, id);
+            assert!(!c.deletes.running(id, ticket));
+            ticket = new;
+        }
+        let proof = c.volume.remove(&a)?;
+        c.release(proof)?;
+        assert_eq!(c.ledger.total().inodes, 0);
+        assert!(c.deletes.items.is_empty() && c.deletes.due.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn blocked_work_is_bounded_and_fair() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        for id in 1..=33 {
+            let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+            c.retire(r.id)?;
+            if id <= 32 {
+                c.physical.insert(r.id);
+            }
+        }
+        let now = Instant::now();
+        assert!(c.next_delete(now)?.is_none());
+        assert_eq!(c.deletes.due.len(), 33);
+        assert_eq!(c.next_delete(now)?.unwrap().0.record.id, 33);
+        assert!(c.next_delete(now)?.is_none());
+        c.physical.clear();
+        assert_eq!(
+            c.next_delete(now + Duration::from_millis(10))?
+                .unwrap()
+                .0
+                .record
+                .id,
+            1
+        );
+        Ok(())
+    }
     #[test]
     fn last_pin_and_last_job_precede_refund() -> io::Result<()> {
         let (_tmp, mut c) = fixture();

@@ -113,6 +113,7 @@ struct Writing {
     done: oneshot::Receiver<io::Result<Completion>>,
 }
 struct Removing {
+    ticket: u64,
     id: u64,
     done: oneshot::Receiver<io::Result<Reclaimed>>,
 }
@@ -122,7 +123,6 @@ pub(super) struct Driver {
     garbage: Lane,
     active: Vec<Writing>,
     removing: Option<Removing>,
-    retry: Instant,
     pub c: Coordinator,
     pub accepting: Arc<AtomicBool>,
     pub dirty: Arc<parking_lot::Mutex<std::collections::BTreeSet<u64>>>,
@@ -142,7 +142,6 @@ impl Driver {
             garbage: Lane::new("drc-delete", 1, 1, c.healthy.clone())?,
             active: vec![],
             removing: None,
-            retry: Instant::now(),
             dirty: Default::default(),
             resume_fills: Instant::now(),
             c,
@@ -255,12 +254,13 @@ impl Driver {
                 Err(Closed) => return Err(invalid()),
                 Err(Empty) => {}
                 Ok(result) => {
-                    self.c.physical.remove(&id);
+                    let ticket = job.ticket;
+                    require(self.c.deletes.running(id, ticket) && self.c.physical.remove(&id))?;
                     self.removing = None;
                     match result {
                         Ok(proof) => self.c.release(proof)?,
                         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Err(e),
-                        Err(_) => self.retry = Instant::now() + Duration::from_secs(1),
+                        Err(_) => self.c.deletes.defer(id, ticket, Instant::now(), true)?,
                     }
                 }
             }
@@ -276,19 +276,19 @@ impl Driver {
         if let Some(id) = id {
             self.c.retire(id)?;
         }
-        if self.removing.is_none() && Instant::now() >= self.retry {
+        if self.removing.is_none() {
             if self.c.ledger.buckets[super::ledger::Stage::Deleting as usize].inodes == 0 {
                 self.c.sweep(32)?;
             }
-            if self.c.ledger.buckets[super::ledger::Stage::Deleting as usize].inodes == 0 {
-                return Ok(());
-            }
-            if let Some(r) = self.c.files.keys().find_map(|id| self.c.reclaimable(*id)) {
+            let now = Instant::now();
+            if let Some((r, ticket)) = self.c.next_delete(now)? {
                 let volume = self.c.volume.clone();
                 let id = r.record.id;
                 if let Some(done) = self.garbage.sender.run(move || volume.remove(&r)) {
-                    self.c.physical.insert(id);
-                    self.removing = Some(Removing { id, done });
+                    require(self.c.physical.insert(id))?;
+                    self.removing = Some(Removing { id, ticket, done });
+                } else {
+                    self.c.deletes.defer(id, ticket, now, false)?;
                 }
             }
         }

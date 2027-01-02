@@ -25,6 +25,7 @@ pub(super) struct Coordinator {
     pub catalog: Catalog,
     pub clock: super::eviction::Clock,
     pub physical: std::collections::HashSet<u64>,
+    pub deletes: super::reclaim::Deletes,
     pub retired: HashMap<u64, std::sync::Weak<Entry>>,
     pub index: Index,
     pub volume: Arc<VolumeGuard>,
@@ -47,6 +48,7 @@ impl Coordinator {
             catalog: Catalog::default(),
             clock: Default::default(),
             physical: Default::default(),
+            deletes: Default::default(),
             retired: HashMap::new(),
             healthy: Arc::new(AtomicBool::new(true)),
         })
@@ -297,6 +299,7 @@ impl Coordinator {
             self.retired.insert(id, Arc::downgrade(&e));
         }
         self.files.insert(id, r);
+        self.deletes.enqueue(id, std::time::Instant::now())?;
         Ok(true)
     }
 }
