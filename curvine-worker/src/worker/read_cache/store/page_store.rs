@@ -1,0 +1,154 @@
+// Copyright 2027 Curvine Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+use super::{
+    invalid,
+    record::{Record, State},
+    require,
+    volume::VolumeGuard,
+};
+use std::{
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::Path,
+};
+
+/// Only a successful read-back and durable rename can produce a Staged value.
+pub(super) struct Staged(Record);
+impl Staged {
+    pub fn into_record(self) -> Record {
+        self.0
+    }
+}
+
+fn header(g: &VolumeGuard, r: &Record) -> io::Result<Vec<u8>> {
+    let mut immutable = r.clone();
+    immutable.state = State::Writing;
+    let record = immutable.encode()?;
+    let mut h = b"DRCP\x01".to_vec();
+    h.extend(g.spec.id.to_be_bytes());
+    h.extend((record.len() as u32).to_be_bytes());
+    h.extend(record);
+    Ok(h)
+}
+
+fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
+    let a = CString::new(src.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let b = CString::new(dst.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    // SAFETY: both paths are live C strings and the two names are in one private directory.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+impl VolumeGuard {
+    pub fn verify(&self, r: &Record, temp: bool) -> io::Result<Vec<u8>> {
+        self.check()?;
+        self.check_entry(&self.pages, true)?;
+        let path = self.pages.join(r.name(temp));
+        self.check_entry(&path, false)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && m.dev() == self.spec.device
+                && m.nlink() == 1
+                && m.len() == r.file_size()?
+                && m.blocks().checked_mul(512) == Some(r.charge),
+        )?;
+        let h = header(self, r)?;
+        let mut actual = vec![0; h.len()];
+        file.read_exact(&mut actual)?;
+        require(h == actual)?;
+        let mut data = vec![0; r.len()];
+        file.read_exact(&mut data)?;
+        require(file.read(&mut [0])? == 0 && crc32c::crc32c(&data) == r.crc)?;
+        self.check()?;
+        Ok(data)
+    }
+
+    pub fn stage(&self, r: Record, data: &[u8]) -> io::Result<Staged> {
+        self.check()?;
+        self.check_entry(&self.pages, true)?;
+        require(
+            r.state == State::Writing
+                && data.len() == r.len()
+                && self.allocation(r.file_size()?) == Some(r.charge),
+        )?;
+        let tmp = self.pages.join(r.name(true));
+        let dst = self.pages.join(r.name(false));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        // SAFETY: this private regular file is open and sizes are bounded by the page format.
+        let err = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, r.file_size()? as i64) };
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        file.write_all(&header(self, &r)?)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        require(self.verify(&r, true)? == data)?;
+        rename_new(&tmp, &dst)?;
+        File::open(&self.pages)?.sync_all()?;
+        self.check()?;
+        Ok(Staged(r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{coordinator::fixture, record::specimen};
+    use super::*;
+    #[test]
+    fn staged_is_not_published() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+        let staged = c.volume.stage(r.clone(), b"abc")?;
+        assert!(staged.into_record() == r);
+        assert_eq!(c.volume.verify(&r, false)?, b"abc");
+        assert!(c.volume.stage(r.clone(), b"abc").is_err());
+        assert_eq!(c.volume.verify(&r, false)?, b"abc");
+        assert!(c
+            .index
+            .db
+            .get_cf("pages", r.key.encode_local_v1().unwrap())
+            .unwrap()
+            .is_none());
+        Ok(())
+    }
+    #[test]
+    fn corrupted_staging_is_never_renamed() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        let r = c.begin(specimen(1).key, b"abc")?.unwrap();
+        assert!(c.volume.stage(r.clone(), b"bad").is_err());
+        assert!(!c.volume.pages.join(r.name(false)).exists());
+        fs::write(c.volume.pages.join(r.name(true)), b"x")?;
+        assert!(c.volume.verify(&r, true).is_err());
+        Ok(())
+    }
+}
