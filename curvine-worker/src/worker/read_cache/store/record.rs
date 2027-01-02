@@ -69,6 +69,54 @@ impl Record {
     }
 }
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Owner {
+    pub volume: u128,
+    pub id: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub seconds: i64,
+    pub nanos: u32,
+}
+
+#[cfg(test)]
+impl Owner {
+    pub fn encode(self) -> io::Result<Vec<u8>> {
+        require(
+            self.volume != 0
+                && self.id != 0
+                && self.device != 0
+                && self.inode != 0
+                && self.seconds > 0
+                && self.nanos < 1_000_000_000,
+        )?;
+        let mut raw = vec![1];
+        raw.extend(self.volume.to_be_bytes());
+        raw.extend(self.id.to_be_bytes());
+        raw.extend(self.device.to_be_bytes());
+        raw.extend(self.inode.to_be_bytes());
+        raw.extend(self.seconds.to_be_bytes());
+        raw.extend(self.nanos.to_be_bytes());
+        Ok(seal(raw))
+    }
+
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let raw = checked(bytes)?;
+        require(raw.len() == 53 && raw[0] == 1)?;
+        let owner = Self {
+            volume: u128::from_be_bytes(raw[1..17].try_into().unwrap()),
+            id: u64::from_be_bytes(raw[17..25].try_into().unwrap()),
+            device: u64::from_be_bytes(raw[25..33].try_into().unwrap()),
+            inode: u64::from_be_bytes(raw[33..41].try_into().unwrap()),
+            seconds: i64::from_be_bytes(raw[41..49].try_into().unwrap()),
+            nanos: u32::from_be_bytes(raw[49..53].try_into().unwrap()),
+        };
+        require(owner.encode()? == bytes)?;
+        Ok(owner)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn specimen(id: u64) -> Record {
     use curvine_model::read_cache::{ObjectKey, RouteKey};
     let route = RouteKey::new("c", 1, "d", "p").unwrap();
@@ -87,6 +135,40 @@ pub(super) fn specimen(id: u64) -> Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_encoding() -> io::Result<()> {
+        let row = Owner {
+            volume: 1,
+            id: 2,
+            device: 3,
+            inode: 4,
+            seconds: 5,
+            nanos: 6,
+        };
+        let mut raw = vec![0; 53];
+        for (i, b) in [(0, 1), (16, 1), (24, 2), (32, 3), (40, 4), (48, 5), (52, 6)] {
+            raw[i] = b;
+        }
+        let wire = seal(raw.clone());
+        assert_eq!(row.encode()?, wire);
+        assert_eq!(Owner::decode(&wire)?, row);
+        for i in 0..wire.len() {
+            assert!(Owner::decode(&wire[..i]).is_err());
+            let mut bad = wire.clone();
+            bad[i] ^= 1;
+            assert!(Owner::decode(&bad).is_err());
+        }
+        raw[0] = 2;
+        assert!(Owner::decode(&seal(raw)).is_err());
+        assert!(Owner::decode(&[wire, vec![0]].concat()).is_err());
+        assert!(Owner {
+            nanos: 1_000_000_000,
+            ..row
+        }
+        .encode()
+        .is_err());
+        Ok(())
+    }
     #[test]
     fn record_is_bounded_and_checked() {
         let r = specimen(1);

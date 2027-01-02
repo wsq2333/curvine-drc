@@ -171,6 +171,62 @@ impl VolumeGuard {
             .open(p)?;
         require(handle.metadata()?.dev() == self.spec.device && mount_id(&handle)? == self.mount)
     }
+    pub fn checked_file(&self, path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && m.nlink() == 1
+                && m.dev() == self.spec.device
+                && mount_id(&file)? == self.mount
+                && path.symlink_metadata()?.ino() == m.ino(),
+        )?;
+        Ok(file)
+    }
+
+    #[cfg(test)]
+    pub fn owner(&self, file: &File, id: u64, links: u64) -> io::Result<super::record::Owner> {
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && m.nlink() == links
+                && m.dev() == self.spec.device
+                && mount_id(file)? == self.mount,
+        )?;
+        let mask = libc::STATX_INO | libc::STATX_BTIME;
+        let mut st = std::mem::MaybeUninit::<libc::statx>::uninit();
+        // SAFETY: the file descriptor is borrowed, the empty path is terminated,
+        // and statx writes the output structure on success.
+        if unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                mask,
+                st.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful statx initialized the result. Require both fields.
+        let st = unsafe { st.assume_init() };
+        require(st.stx_mask & mask == mask && st.stx_ino == m.ino())?;
+        let owner = super::record::Owner {
+            volume: self.spec.id,
+            id,
+            device: m.dev(),
+            inode: m.ino(),
+            seconds: st.stx_btime.tv_sec,
+            nanos: st.stx_btime.tv_nsec,
+        };
+        owner.encode()?;
+        Ok(owner)
+    }
+
     pub fn validate_layout(&self) -> io::Result<()> {
         self.check()?;
         for e in fs::read_dir(&self.spec.root)? {
@@ -223,6 +279,30 @@ pub(super) fn fixture() -> (tempfile::TempDir, VolumeSpec) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn descriptor_evidence() -> io::Result<()> {
+        let (_tmp, s) = fixture();
+        let g = VolumeGuard::acquire(s, Mode::InitEmpty)?;
+        let p = g.pages.join("evidence");
+        fs::write(&p, b"x")?;
+        let f = g.checked_file(&p)?;
+        let owner = g.owner(&f, 1, 1)?;
+        assert_eq!(g.owner(&g.checked_file(&p)?, 1, 1)?, owner);
+        assert_ne!(
+            super::super::record::Owner {
+                seconds: owner.seconds + 1,
+                ..owner
+            },
+            owner
+        );
+        assert!(g.owner(&f, 1, 0).is_err());
+        let link = g.pages.join("link");
+        std::os::unix::fs::symlink(&p, &link)?;
+        assert!(g.checked_file(&link).is_err());
+        fs::hard_link(&p, g.pages.join("alias"))?;
+        assert!(g.checked_file(&p).is_err());
+        Ok(())
+    }
     #[test]
     fn exclusive_volume() {
         let (_tmp, s) = fixture();

@@ -40,6 +40,19 @@ fn header(g: &VolumeGuard, r: &Record) -> io::Result<Vec<u8>> {
     Ok(h)
 }
 
+/// Only classify truncation after proving ownership independently.
+#[cfg(test)]
+fn known_header(actual: &[u8], expected: &[u8]) -> io::Result<bool> {
+    if actual.starts_with(b"DRCP") && actual.len() >= 5 {
+        require(actual[4] == 1)?;
+    }
+    if actual.len() < 25 {
+        return Ok(false);
+    }
+    require(expected.starts_with(actual))?;
+    Ok(actual.len() == expected.len())
+}
+
 fn rename_new(src: &Path, dst: &Path) -> io::Result<()> {
     let a = CString::new(src.as_os_str().as_bytes()).map_err(|_| invalid())?;
     let b = CString::new(dst.as_os_str().as_bytes()).map_err(|_| invalid())?;
@@ -64,11 +77,7 @@ impl VolumeGuard {
         self.check()?;
         self.check_entry(&self.pages, true)?;
         let path = self.pages.join(r.name(temp));
-        self.check_entry(&path, false)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let mut file = self.checked_file(&path)?;
         let m = file.metadata()?;
         require(
             m.is_file()
@@ -157,6 +166,19 @@ impl VolumeGuard {
 mod tests {
     use super::super::{coordinator::fixture, record::specimen};
     use super::*;
+    #[test]
+    fn version_precedes_length() -> io::Result<()> {
+        let mut h = b"DRCP\x01".to_vec();
+        h.resize(64, 0);
+        for n in [0, 3, 5, 7, 24, 25, 63] {
+            assert!(!known_header(&h[..n], &h)?);
+        }
+        assert!(known_header(&h, &h)?);
+        assert!(!known_header(b"corrupt", &h)?);
+        assert!(known_header(b"DRCP\x02", &h).is_err());
+        assert!(known_header(&[0; 25], &h).is_err());
+        Ok(())
+    }
     #[test]
     fn staged_is_not_published() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
