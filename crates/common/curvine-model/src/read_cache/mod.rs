@@ -5,6 +5,7 @@
 //! Membership and local writer epochs do not identify object content.
 use std::ops::Range;
 
+mod disk;
 pub mod ring;
 pub mod wire;
 
