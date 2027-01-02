@@ -23,6 +23,7 @@ use std::{
 
 pub(super) struct Coordinator {
     pub catalog: Catalog,
+    pub physical: std::collections::HashSet<u64>,
     pub retired: HashMap<u64, std::sync::Weak<Entry>>,
     pub index: Index,
     pub volume: Arc<VolumeGuard>,
@@ -41,6 +42,7 @@ impl Coordinator {
             files: HashMap::new(),
             current: HashMap::new(),
             catalog: Catalog::default(),
+            physical: Default::default(),
             retired: HashMap::new(),
             healthy: Arc::new(AtomicBool::new(true)),
         })

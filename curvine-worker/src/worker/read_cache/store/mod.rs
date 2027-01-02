@@ -27,5 +27,6 @@ mod index;
 mod ledger;
 mod page_store;
 mod read;
+mod reclaim;
 mod record;
 mod volume;
