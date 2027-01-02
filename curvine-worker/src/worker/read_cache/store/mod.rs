@@ -30,4 +30,5 @@ mod page_store;
 mod read;
 mod reclaim;
 mod record;
+mod recovery;
 mod volume;
