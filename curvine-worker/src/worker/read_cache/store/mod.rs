@@ -32,4 +32,5 @@ mod read;
 mod reclaim;
 mod record;
 mod recovery;
+mod storage;
 mod volume;

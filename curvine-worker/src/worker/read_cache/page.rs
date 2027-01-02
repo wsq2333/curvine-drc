@@ -1,10 +1,10 @@
 // Copyright 2026 Curvine Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! In-memory sharing only. A subscription lives through the response flush.
+//! Share verified bytes through response flush and optional local publication.
 use super::{
     budget::Budget,
-    flight::{FlightTable, Subscription},
+    flight::{FlightTable, Handoff, Subscription},
     stat::classify,
 };
 use bytes::Bytes;
@@ -28,13 +28,18 @@ impl Get for PageSource {
 }
 
 /// Implementations may only return verified, already charged pages.
+#[async_trait::async_trait]
 pub trait Visible: Send + Sync + 'static {
-    fn lookup(&self, key: &PageKey) -> Option<Bytes>;
+    async fn lookup(&self, key: &PageKey, budget: Arc<Budget>) -> Result<Option<Bytes>, Failure>;
+    fn offer(&self, _: &PageKey, _: &Bytes) -> Option<Handoff<PageKey, Bytes>> {
+        None
+    }
 }
 pub struct NoStorage;
+#[async_trait::async_trait]
 impl Visible for NoStorage {
-    fn lookup(&self, _: &PageKey) -> Option<Bytes> {
-        None
+    async fn lookup(&self, _: &PageKey, _: Arc<Budget>) -> Result<Option<Bytes>, Failure> {
+        Ok(None)
     }
 }
 
@@ -55,6 +60,10 @@ impl Pages {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn attach(&mut self, store: Arc<dyn Visible>) {
+        self.visible = store;
+    }
     pub fn readers(&self, key: &PageKey) -> usize {
         self.flights.readers(key)
     }
@@ -63,19 +72,23 @@ impl Pages {
         let origin = self.origin.clone();
         let visible = self.visible.clone();
         let budget = self.budget.clone();
-        self.flights.join(key.clone(), move || async move {
+        self.flights.join_retained(key.clone(), move || async move {
             let range = key.range();
             let size = usize::try_from(range.end - range.start).map_err(|_| DrcInvalid)?;
             if size > 4 << 20 {
                 return Err(DrcInvalid);
             }
             // Recheck after registration. No origin slot is needed on a hit.
-            if let Some(bytes) = visible.lookup(&key) {
-                return (bytes.len() == size).then_some(bytes).ok_or(DrcInvalid);
+            if let Some(bytes) = visible.lookup(&key, budget.clone()).await? {
+                return (bytes.len() == size)
+                    .then_some((bytes, None))
+                    .ok_or(DrcInvalid);
             }
             let ticket = budget.page(size).ok_or(DrcBusy)?;
             let bytes = origin.get(&key).await.map_err(classify)?;
-            ticket.finish(bytes).ok_or(DrcInvalid)
+            let page = ticket.finish(bytes).ok_or(DrcInvalid)?;
+            let offer = visible.offer(&key, &page);
+            Ok((page, offer))
         })
     }
 
@@ -110,9 +123,10 @@ mod tests {
             .unwrap()
     }
     struct Hit(Bytes);
+    #[async_trait::async_trait]
     impl Visible for Hit {
-        fn lookup(&self, _: &PageKey) -> Option<Bytes> {
-            Some(self.0.clone())
+        async fn lookup(&self, _: &PageKey, _: Arc<Budget>) -> Result<Option<Bytes>, Failure> {
+            Ok(Some(self.0.clone()))
         }
     }
     #[tokio::test]

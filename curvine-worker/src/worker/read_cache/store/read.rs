@@ -24,6 +24,9 @@ pub(super) enum Lookup {
 }
 
 impl Pin {
+    pub fn id(&self) -> u64 {
+        self.0.record.id
+    }
     pub fn acquire(map: &Catalog, key: &PageKey) -> Option<Self> {
         let locked = map.lock();
         let entry = locked.get(key)?;
