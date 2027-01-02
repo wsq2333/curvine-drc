@@ -20,7 +20,7 @@ pub(super) fn cut(point: &'static str) {
         hook(point)
     }
 }
-fn open(root: &Path, mode: Mode) -> io::Result<Coordinator> {
+fn spec(root: &Path) -> io::Result<VolumeSpec> {
     let s = VolumeSpec {
         root: root.into(),
         id: 7,
@@ -31,6 +31,10 @@ fn open(root: &Path, mode: Mode) -> io::Result<Coordinator> {
         unit: 4096,
         simulated: true,
     };
+    Ok(s)
+}
+fn open(root: &Path, mode: Mode) -> io::Result<Coordinator> {
+    let s = spec(root)?;
     let q = Quota {
         pages: Space {
             bytes: 16 << 20,
@@ -54,7 +58,11 @@ fn key(name: &str) -> PageKey {
 fn write(c: &mut Coordinator, name: &str) -> io::Result<u64> {
     let r = c.begin(key(name), b"abc")?.ok_or_else(super::invalid)?;
     let id = r.id;
-    let staged = c.stage(r, b"abc")?;
+    let staged = c.stage(r, b"abc").inspect_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            cut("collision");
+        }
+    })?;
     require(c.publish(staged, || true)?)?;
     cut("visible");
     Ok(id)
@@ -89,6 +97,68 @@ pub fn exercise(root: &Path, init: bool, replay: bool, hook: Hook) -> io::Result
     }
     HOOK.set(None);
     Ok(())
+}
+/// Independent read-only inventory for the crash driver. Do not run repair
+/// or use Coordinator accounting to establish the expected counts.
+pub fn inventory(root: &Path) -> io::Result<(usize, usize, usize)> {
+    use super::{
+        index::*,
+        record::{Owner, Record, State},
+        volume::VolumeGuard,
+    };
+    let g = VolumeGuard::acquire(spec(root)?, Mode::OpenExisting)?;
+    let db = Index::open(&g, Mode::OpenExisting, true)?;
+    let mut files = std::collections::HashMap::new();
+    let mut owners = std::collections::HashMap::new();
+    for pair in db.db.bulk_scan(META).map_err(io::Error::other)? {
+        let (k, v) = pair.map_err(io::Error::other)?;
+        if k.as_ref() == HEAD || k.as_ref() == SEQ {
+            continue;
+        }
+        if k.starts_with(b"o") {
+            let o = Owner::decode(&v)?;
+            require(k.as_ref() == owner_key(o.id) && owners.insert(o.id, o).is_none())?;
+        } else {
+            let r = Record::decode(&v)?;
+            require(k.as_ref() == file_key(r.id) && files.insert(r.id, r).is_none())?;
+        }
+    }
+    let mut live = 0;
+    for pair in db.db.bulk_scan(PAGES).map_err(io::Error::other)? {
+        let (k, v) = pair.map_err(io::Error::other)?;
+        let r = Record::decode(&v)?;
+        require(
+            r.state == State::Live
+                && files.get(&r.id) == Some(&r)
+                && PageKey::decode_local_v1(&k).as_ref() == Some(&r.key),
+        )?;
+        live += 1;
+    }
+    let mut count = 0;
+    for e in g.pages.read_dir()? {
+        let e = e?;
+        let id = u64::from_str_radix(
+            e.file_name()
+                .to_str()
+                .and_then(|s| s.split_once('.'))
+                .ok_or_else(super::invalid)?
+                .0,
+            16,
+        )
+        .map_err(|_| super::invalid())?;
+        let f = g.checked_file(&e.path())?;
+        let blocks = e.metadata()?.blocks();
+        require(
+            owners.get(&id) == Some(&g.owner(&f, id, 1)?)
+                && files.get(&id).is_some_and(|r| r.charge == blocks * 512),
+        )?;
+        count += 1;
+    }
+    require(
+        owners.keys().all(|id| files.contains_key(id))
+            && live == files.values().filter(|r| r.state == State::Live).count(),
+    )?;
+    Ok((files.len(), owners.len(), count))
 }
 pub fn inspect(root: &Path) -> io::Result<bool> {
     let c = open(root, Mode::OpenExisting)?;

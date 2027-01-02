@@ -14,7 +14,11 @@ use std::{
 };
 
 fn barrier(point: &'static str) {
-    if std::env::var("DRC_CASE").as_deref() == Ok(point) {
+    let case = std::env::var("DRC_CASE");
+    if case.as_deref() == Ok("collision") && point == "intent" {
+        std::fs::write("pages/0000000000000002.tmp", b"sentinel").unwrap();
+    }
+    if case.as_deref() == Ok(point) {
         println!("\nDRC_CUT");
         std::io::stdout().flush().unwrap();
         loop {
@@ -79,6 +83,10 @@ fn crash_boundaries() {
         ("created", Some(false)),
         ("partial", Some(false)),
         ("file_sync", Some(false)),
+        ("prepared", Some(false)),
+        ("binding", Some(false)),
+        ("bound", Some(false)),
+        ("linked", Some(false)),
         ("renamed", Some(false)),
         ("dir_sync", Some(false)),
         ("batch", None),
@@ -94,6 +102,14 @@ fn crash_boundaries() {
     ] {
         let tmp = scratch();
         interrupt(tmp.path(), point);
+        let inventory = crash::inventory(tmp.path()).unwrap();
+        match point {
+            "prepared" | "binding" => assert_eq!(inventory, (2, 1, 1)),
+            "bound" => assert_eq!(inventory, (2, 2, 1)),
+            "linked" | "renamed" => assert_eq!(inventory, (2, 2, 2)),
+            "forget" => assert_eq!(inventory, (2, 2, 2)),
+            _ => {}
+        }
         let first = crash::inspect(tmp.path()).unwrap();
         if let Some(want) = expected {
             assert_eq!(first, want, "{point}");
@@ -103,12 +119,32 @@ fn crash_boundaries() {
 }
 #[test]
 fn interrupted_recovery_is_idempotent() {
-    for point in ["partial", "renamed", "retired", "unlinked"] {
+    for point in [
+        "partial", "binding", "bound", "linked", "renamed", "retired", "unlinked",
+    ] {
         let tmp = scratch();
         interrupt(tmp.path(), point);
         interrupt(tmp.path(), "replay");
         for _ in 0..2 {
             assert_eq!(crash::inspect(tmp.path()).unwrap(), point == "unlinked");
         }
+    }
+}
+
+#[test]
+fn collision_survives_repeated_open() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = scratch();
+    interrupt(tmp.path(), "collision");
+    let p = tmp.path().join("pages/0000000000000002.tmp");
+    let m = p.metadata().unwrap();
+    for _ in 0..2 {
+        assert!(crash::inspect(tmp.path()).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"sentinel");
+        assert_eq!(p.metadata().unwrap().ino(), m.ino());
+        assert_eq!(
+            p.metadata().unwrap().created().unwrap(),
+            m.created().unwrap()
+        );
     }
 }

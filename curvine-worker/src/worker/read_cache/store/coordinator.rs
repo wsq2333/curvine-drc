@@ -151,7 +151,11 @@ impl Coordinator {
             .map_err(io::Error::other)?;
         #[cfg(all(test, feature = "drc-test-support"))]
         super::crash::checkpoint("bind_submit", &self.healthy)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("binding");
         self.persist(batch)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("bound");
         #[cfg(all(test, feature = "drc-test-support"))]
         super::crash::checkpoint("bind_ack", &self.healthy)?;
         self.owners.insert(r.id, p.owner);
@@ -161,6 +165,8 @@ impl Coordinator {
     #[cfg(any(test, feature = "drc-test-support"))]
     pub fn stage(&mut self, r: Record, data: &[u8]) -> io::Result<Staged> {
         let p = self.volume.prepare(r, data)?;
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("prepared");
         self.bind(&p)?;
         self.volume.assign(p)
     }

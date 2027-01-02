@@ -226,6 +226,8 @@ impl VolumeGuard {
         {
             return Err(io::Error::last_os_error());
         }
+        #[cfg(feature = "drc-test-support")]
+        super::crash::cut("linked");
         let named = self.checked_file(&self.pages.join(r.name(true)))?;
         require(self.owner(&named, r.id, 1)? == owner)?;
         rename_new(dir, &tmp, &dst)?;
