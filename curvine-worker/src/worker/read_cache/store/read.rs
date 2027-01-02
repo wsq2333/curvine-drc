@@ -35,6 +35,7 @@ impl Pin {
         match volume.verify(r, false) {
             Ok(data) => {
                 let page = ticket.finish(Bytes::from(data)).ok_or(DrcInvalid)?;
+                self.0.recent.store(true, Ordering::Relaxed);
                 Ok(Lookup::Hit(page))
             }
             Err(e)

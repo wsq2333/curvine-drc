@@ -23,6 +23,7 @@ use std::{
 
 pub(super) struct Coordinator {
     pub catalog: Catalog,
+    pub clock: super::eviction::Clock,
     pub physical: std::collections::HashSet<u64>,
     pub retired: HashMap<u64, std::sync::Weak<Entry>>,
     pub index: Index,
@@ -42,6 +43,7 @@ impl Coordinator {
             files: HashMap::new(),
             current: HashMap::new(),
             catalog: Catalog::default(),
+            clock: Default::default(),
             physical: Default::default(),
             retired: HashMap::new(),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -68,7 +70,7 @@ impl Coordinator {
     /// The volume id is implicit in the database and explicit in the page header.
     pub fn begin(&mut self, key: PageKey, bytes: &[u8]) -> io::Result<Option<Record>> {
         self.ensure()?;
-        if self.current.contains_key(&key) {
+        if self.pressured() || self.current.contains_key(&key) {
             return Ok(None);
         }
         let id = self.index.high.checked_add(1).ok_or_else(invalid)?;
@@ -108,12 +110,14 @@ pub(super) type Catalog = Arc<Mutex<HashMap<PageKey, Arc<Entry>>>>;
 pub(super) struct Entry {
     pub record: Record,
     pub blocked: AtomicBool,
+    pub recent: AtomicBool,
 }
 impl Entry {
     pub fn new(record: Record) -> Arc<Self> {
         Arc::new(Self {
             record,
             blocked: AtomicBool::new(false),
+            recent: AtomicBool::new(true),
         })
     }
 }
@@ -155,6 +159,7 @@ impl Coordinator {
         self.ledger
             .change(r.id, Stage::Writing, Some(Stage::Used))?;
         self.files.insert(r.id, r.clone());
+        self.clock.track(r.id);
         map.insert(r.key.clone(), Entry::new(r));
         Ok(true)
     }
@@ -196,6 +201,7 @@ impl Coordinator {
             .map_err(io::Error::other)?;
         self.persist(w)?;
         self.ledger.change(id, from, Some(Stage::Deleting))?;
+        self.clock.forget(id);
         self.current.remove(&r.key);
         if let Some(e) = self.catalog.lock().remove(&r.key) {
             self.retired.insert(id, Arc::downgrade(&e));

@@ -23,6 +23,7 @@ fn seal(mut b: Vec<u8>) -> Vec<u8> {
     b
 }
 mod coordinator;
+mod eviction;
 mod index;
 mod ledger;
 mod page_store;
