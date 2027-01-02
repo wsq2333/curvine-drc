@@ -206,6 +206,10 @@ impl Service {
         true
     }
 
+    #[cfg(all(feature = "drc-test-support", target_os = "linux"))]
+    pub fn probe(&self) -> Option<Arc<super::store::Probe>> {
+        self.storage.as_ref()?.probe()
+    }
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
     }

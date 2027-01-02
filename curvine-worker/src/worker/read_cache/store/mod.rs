@@ -132,3 +132,59 @@ mod lifecycle {
 
 #[cfg(feature = "drc-test-support")]
 pub mod crash;
+/// Test-only events for deterministic fill and origin-denial integration tests.
+#[cfg(feature = "drc-test-support")]
+#[derive(Default)]
+pub struct Probe {
+    pub disk_reads: std::sync::atomic::AtomicUsize,
+    pub publications: std::sync::atomic::AtomicUsize,
+    pub staged: tokio::sync::Notify,
+    pub sealed: tokio::sync::Notify,
+    pub read_held: tokio::sync::Notify,
+    pub reclaimed: tokio::sync::Notify,
+    reader: parking_lot::Mutex<bool>,
+    read_release: parking_lot::Condvar,
+    pub deny_quota: std::sync::atomic::AtomicBool,
+    pub deny_space: std::sync::atomic::AtomicBool,
+    paused: parking_lot::Mutex<bool>,
+    release: parking_lot::Condvar,
+}
+#[cfg(feature = "drc-test-support")]
+impl Probe {
+    pub fn pause_read(&self) {
+        *self.reader.lock() = true;
+    }
+    pub fn resume_read(&self) {
+        *self.reader.lock() = false;
+        self.read_release.notify_all();
+    }
+    fn before_read(&self) -> bool {
+        let mut held = self.reader.lock();
+        if *held {
+            self.read_held.notify_one();
+        }
+        !self
+            .read_release
+            .wait_while_for(&mut held, |v| *v, std::time::Duration::from_secs(15))
+            .timed_out()
+    }
+    pub fn pause(&self) {
+        *self.paused.lock() = true;
+    }
+    pub fn resume(&self) {
+        *self.paused.lock() = false;
+        self.release.notify_all();
+    }
+    fn after_stage(&self) -> io::Result<()> {
+        self.staged.notify_one();
+        let mut gate = self.paused.lock();
+        if self
+            .release
+            .wait_while_for(&mut gate, |v| *v, std::time::Duration::from_secs(15))
+            .timed_out()
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}

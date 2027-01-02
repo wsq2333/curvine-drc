@@ -1,7 +1,7 @@
 // Copyright 2026 Curvine Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Loopback only, ephemeral credentials, no Master or storage dependencies.
+//! Loopback only, ephemeral credentials, no Master or production storage dependencies.
 use curvine_client_core::read_cache::{
     pool::{Limits as ClientLimits, Pool},
     route::{Router, ViewProvider},
@@ -69,7 +69,20 @@ impl Rig {
         Self::with_options(count, 4 << 20, false).await
     }
     pub async fn with_options(count: u32, size: u32, dual: bool) -> Self {
-        let origin = Origin::start().await;
+        Self::configured(Origin::start().await, count, size, dual, 1, false, |svc| {
+            svc
+        })
+        .await
+    }
+    pub async fn configured(
+        origin: Origin,
+        count: u32,
+        size: u32,
+        dual: bool,
+        session: u64,
+        local: bool,
+        mut configure: impl FnMut(Service) -> Service,
+    ) -> Self {
         let alternate = dual.then(|| origin.other_source());
         let other_binding = alternate
             .as_ref()
@@ -86,12 +99,12 @@ impl Rig {
             peers.push(Peer::Worker {
                 cluster: binding.cluster.clone(),
                 id,
-                session: 1,
+                session,
                 endpoint,
             });
             members.push(Member {
                 id,
-                session: 1,
+                session,
                 weight: 1,
                 ready: true,
                 protocol: 1,
@@ -126,7 +139,7 @@ impl Rig {
                 per_key: 64,
                 heads: if dual { 2 } else { 1 },
                 gets: if dual { 2 } else { 1 },
-                bytes: 8 << 20,
+                bytes: if local { 32 << 20 } else { 8 << 20 },
             }));
             let mount = Mount {
                 source: origin.source.clone(),
@@ -147,7 +160,7 @@ impl Rig {
                     }],
                 });
             }
-            let svc = Arc::new(
+            let svc = Arc::new(configure(
                 Service::new(
                     auth.identity().peer.clone(),
                     1,
@@ -157,7 +170,7 @@ impl Rig {
                     Duration::from_secs(12),
                 )
                 .unwrap(),
-            );
+            ));
             let (exit, mut stop) = oneshot::channel();
             let owner = svc.clone();
             let server = tokio::spawn(async move {
@@ -227,7 +240,10 @@ impl Rig {
         };
         reader
     }
-    pub async fn close(mut self) {
+    pub async fn close(self) {
+        self.disconnect().await.shutdown().await;
+    }
+    pub async fn disconnect(self) -> Origin {
         self.router.pool.revoke();
         if let Some(other) = self.other {
             other.pool.revoke();
@@ -236,7 +252,7 @@ impl Rig {
         for node in self.nodes {
             node.close().await;
         }
-        self.origin.shutdown().await;
         assert_eq!(self.router.pool.usage(), (0, 0, 0));
+        self.origin
     }
 }

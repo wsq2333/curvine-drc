@@ -68,6 +68,8 @@ pub struct Log {
     pub bytes: u64,
     pub abnormal_bytes: u64,
     pub pause_head: bool,
+    pub deny_head: bool,
+    pub deny_get: bool,
     pub pause_get: bool,
     pub signed: usize,
     pub replaced: bool,
@@ -340,6 +342,15 @@ async fn respond(
     };
     if !kind.is_empty() {
         extra.push_str(&format!("x-oss-object-type: {kind}\r\n"));
+    }
+    {
+        let events = log.lock().unwrap();
+        if (head && events.deny_head) || (!head && events.deny_get) {
+            status = "403 Forbidden";
+            length = 0;
+            body = Bytes::new();
+            extra.clear();
+        }
     }
     let validator = if tag.is_empty() {
         String::new()

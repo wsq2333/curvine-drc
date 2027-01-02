@@ -33,12 +33,18 @@ impl Pin {
         (!entry.blocked.load(Ordering::Acquire)).then(|| Self(entry.clone()))
     }
     pub fn read(self, volume: &VolumeGuard, budget: &Budget) -> Result<Lookup, Failure> {
+        #[cfg(feature = "drc-test-support")]
+        if !volume.probe.before_read() {
+            return Err(DrcCancelled);
+        }
         let r = &self.0.record;
         let ticket = budget.local_page(r.len()).ok_or(DrcBusy)?;
         match volume.verify(r, false) {
             Ok(data) => {
                 let page = ticket.finish(Bytes::from(data)).ok_or(DrcInvalid)?;
                 self.0.recent.store(true, Ordering::Relaxed);
+                #[cfg(feature = "drc-test-support")]
+                volume.probe.disk_reads.fetch_add(1, Ordering::Release);
                 Ok(Lookup::Hit(page))
             }
             Err(e)

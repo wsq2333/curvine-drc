@@ -33,6 +33,8 @@ pub enum Mode {
 
 pub struct VolumeGuard {
     pub spec: VolumeSpec,
+    #[cfg(feature = "drc-test-support")]
+    pub probe: std::sync::Arc<super::Probe>,
     pub(super) root: File,
     pub pages: PathBuf,
     mount: u64,
@@ -108,6 +110,8 @@ impl VolumeGuard {
         }
         root.try_lock().map_err(io::Error::other)?;
         let guard = Self {
+            #[cfg(feature = "drc-test-support")]
+            probe: Default::default(),
             pages: p.join("pages"),
             root,
             spec,

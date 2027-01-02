@@ -100,6 +100,10 @@ impl Storage {
         }))
     }
 
+    #[cfg(feature = "drc-test-support")]
+    pub(crate) fn probe(&self) -> Option<Arc<super::Probe>> {
+        Some(self.volume.upgrade()?.probe.clone())
+    }
     pub fn ready(&self) -> bool {
         self.healthy.load(Ordering::Acquire) && self.accepting.load(Ordering::Acquire)
     }

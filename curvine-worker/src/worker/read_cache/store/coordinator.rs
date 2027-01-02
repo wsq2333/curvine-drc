@@ -191,6 +191,15 @@ impl Coordinator {
         self.files.insert(r.id, r.clone());
         self.clock.track(r.id);
         map.insert(r.key.clone(), Entry::new(r));
+        drop(map);
+        #[cfg(feature = "drc-test-support")]
+        {
+            self.volume
+                .probe
+                .publications
+                .fetch_add(1, Ordering::Release);
+            self.volume.probe.sealed.notify_one();
+        }
         Ok(true)
     }
 }

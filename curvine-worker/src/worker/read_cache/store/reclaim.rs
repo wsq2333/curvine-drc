@@ -87,6 +87,8 @@ impl Coordinator {
         self.ledger.change(id, Stage::Deleting, None)?;
         self.files.remove(&id);
         self.retired.remove(&id);
+        #[cfg(feature = "drc-test-support")]
+        self.volume.probe.reclaimed.notify_one();
         Ok(())
     }
 }

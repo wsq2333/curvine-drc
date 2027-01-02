@@ -96,6 +96,22 @@ impl VolumeGuard {
                 && data.len() == r.len()
                 && self.allocation(r.file_size()?) == Some(r.charge),
         )?;
+        #[cfg(feature = "drc-test-support")]
+        if self
+            .probe
+            .deny_space
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        #[cfg(feature = "drc-test-support")]
+        if self
+            .probe
+            .deny_quota
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EDQUOT));
+        }
         let tmp = self.pages.join(r.name(true));
         let dst = self.pages.join(r.name(false));
         let mut file = OpenOptions::new()
@@ -131,6 +147,8 @@ impl VolumeGuard {
         super::crash::cut("dir_sync");
 
         self.check()?;
+        #[cfg(feature = "drc-test-support")]
+        self.probe.after_stage()?;
         Ok(Staged(r))
     }
 }
