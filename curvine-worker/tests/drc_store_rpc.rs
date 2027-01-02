@@ -107,11 +107,23 @@ async fn settled(rig: &Rig, n: usize) {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coalesce_through_fill_and_restart_without_data_get() {
+    coalesce(false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coalesce_while_verifying_and_losing_directory_sync() {
+    coalesce(true).await;
+}
+async fn coalesce(fail: bool) {
+    use std::sync::atomic::Ordering::Release;
     let tmp = scratch();
     let rig = rig_on(&tmp, Origin::start().await, false, false).await;
     let svc = &rig.nodes[0].svc;
     let p = svc.probe().unwrap();
     p.pause();
+    if fail {
+        p.pause_verify.store(true, Release);
+        p.fail_io.store(4, Release);
+    }
     let partition = svc.partition(&rig.binding).unwrap();
     let key = rig.origin.key("stable");
     let page = rig
@@ -163,6 +175,31 @@ async fn coalesce_through_fill_and_restart_without_data_get() {
         r.unwrap();
     }
     until(|| partition.pages.readers(&page) == 0).await;
+    if fail {
+        assert_eq!(p.scratch_bytes.load(Acquire), 64 << 10);
+        assert_eq!(svc.budget().bytes.used(), (4 << 20) + (64 << 10));
+        rig.origin.seen.lock().unwrap().pause_get = true;
+        let competing = async {
+            assert_byte(&rig, "trace", 2).await;
+        };
+        let overlap = async {
+            timeout_at(deadline(), rig.origin.pending.notified())
+                .await
+                .unwrap();
+            assert_eq!(svc.budget().bytes.used(), (12 << 20) + (64 << 10));
+            assert!(svc.budget().bytes.reserve(1).is_none());
+            assert_byte(&rig, "stable", 47).await;
+            rig.origin.seen.lock().unwrap().pause_get = false;
+            rig.origin.release.notify_one();
+        };
+        tokio::join!(competing, overlap);
+        p.resume();
+        until(|| !svc.active() && svc.budget().bytes.used() == 0).await;
+        assert_eq!(p.publications.load(Acquire), 0);
+        assert_eq!(rig.origin.seen.lock().unwrap().ranges.len(), 2);
+        rig.close().await;
+        return;
+    }
     assert_eq!(svc.budget().bytes.used(), 4 << 20);
     assert_byte(&rig, "stable", 47).await;
     assert_eq!(p.disk_reads.load(Acquire), 0);

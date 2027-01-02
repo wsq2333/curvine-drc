@@ -182,6 +182,17 @@ impl VolumeGuard {
             .bytes
             .scratch(r.len())
             .ok_or_else(|| io::Error::other(NoScratch))?;
+        #[cfg(feature = "drc-test-support")]
+        if self
+            .probe
+            .pause_verify
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.probe
+                .scratch_bytes
+                .store(scratch.data.len(), std::sync::atomic::Ordering::Release);
+            self.probe.after_stage()?;
+        }
         require(compare(
             file,
             r.len(),
@@ -289,6 +300,8 @@ impl VolumeGuard {
         super::crash::cut("renamed");
 
         file.sync_all()?;
+        #[cfg(feature = "drc-test-support")]
+        self.probe.check_io(4)?;
         dir.sync_all()?;
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("dir_sync");

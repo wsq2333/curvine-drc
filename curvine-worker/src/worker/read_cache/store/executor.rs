@@ -381,6 +381,12 @@ mod tests {
     }
     #[test]
     fn physical_completion_precedes_handoff_release() -> io::Result<()> {
+        for _ in 0..10 {
+            handoff_once()?;
+        }
+        Ok(())
+    }
+    fn handoff_once() -> io::Result<()> {
         let (_tmp, c) = fixture();
         let catalog = c.catalog.clone();
         let active = Arc::new(AtomicBool::new(true));
@@ -403,9 +409,50 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         assert!(catalog.lock().contains_key(&key));
-        assert_eq!(usage.used(), 0);
+        // Dropping Writing disconnects the hold before dropping the charge.
+        // Join establishes completion of both drops, without a timing assumption.
         active.store(false, Ordering::Release);
         handle.join().unwrap()?;
+        assert_eq!(usage.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "drc-test-support")]
+    fn deferred_old_delete_survives_restart_with_successor() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        c.ledger.limits.pages.bytes = 8192;
+        let spec = c.volume.spec.clone();
+        let limits = c.ledger.limits;
+        let key = specimen(1).key;
+        let a = c.begin(key.clone(), b"abc")?.unwrap();
+        let late = c.stage(a.clone(), b"abc")?;
+        c.physical.insert(a.id);
+        c.retire(a.id)?;
+        let b = c.begin(key.clone(), b"abc")?.unwrap();
+        let current = c.stage(b.clone(), b"abc")?;
+        assert!(c.publish(current, || true)?);
+        assert!(!c.publish(late, || true)?);
+        c.physical.remove(&a.id);
+        c.volume.probe.fail_delete.store(a.id, Ordering::Release);
+        let mut d = Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))?;
+        d.tick()?;
+        assert_eq!(d.removing.as_ref().unwrap().id, a.id);
+        let until = Instant::now() + Duration::from_secs(5);
+        while d.removing.is_some() {
+            d.reap()?;
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        assert_eq!(d.c.ledger.total().bytes, 8192);
+        assert!(d.c.volume.pages.join(a.name(false)).exists());
+        assert_eq!(d.c.catalog.lock()[&key].record.id, b.id);
+        drop(d);
+        let c = Coordinator::recover(spec, super::super::Mode::OpenExisting, limits, 64, |_| true)?;
+        assert_eq!(c.ledger.total().bytes, 4096);
+        assert_eq!(c.catalog.lock()[&key].record.id, b.id);
+        assert!(!c.volume.pages.join(a.name(false)).exists());
+        assert_eq!(c.volume.verify(&b, c.owners[&b.id])?.unwrap(), b"abc");
         Ok(())
     }
 
@@ -414,11 +461,16 @@ mod tests {
         let (_tmp, c) = fixture();
         let mut driver = Driver::new(c, 1, Arc::new(|_| true), Arc::new(AtomicBool::new(true)))?;
         let (go, wait) = mpsc::channel();
+        let (entered, ready) = mpsc::channel();
         let started = driver
             .writers
             .sender
-            .run(move || wait.recv().unwrap())
+            .run(move || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap()
+            })
             .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
         let key = specimen(1).key;
         let usage = Usage::new(3);
         let (held, done) = mpsc::channel::<()>();

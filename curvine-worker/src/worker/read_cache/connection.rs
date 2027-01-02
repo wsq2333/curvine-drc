@@ -191,18 +191,17 @@ impl Service {
                 return Err(invalid());
             }
             #[cfg(feature = "drc-test-support")]
-            if response._page.is_some() {
-                if self
+            if response._page.is_some()
+                && self
                     .faults
                     .cut
                     .swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
-                    let n = curvine_rpc::message::PROTOCOL_USIZE
-                        + response.message.header_len()
-                        + response.message.data_len() / 2;
-                    timeout_at(response.until, frame.send_prefix(&response.message, n)).await??;
-                    return Ok(());
-                }
+            {
+                let n = curvine_rpc::message::PROTOCOL_USIZE
+                    + response.message.header_len()
+                    + response.message.data_len() / 2;
+                timeout_at(response.until, frame.send_prefix(&response.message, n)).await??;
+                return Ok(());
             }
             timeout_at(response.until, frame.send(&response.message)).await??;
             if !response.message.is_success() {

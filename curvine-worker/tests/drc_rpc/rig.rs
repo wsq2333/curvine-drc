@@ -139,7 +139,13 @@ impl Rig {
                 per_key: 64,
                 heads: if dual { 2 } else { 1 },
                 gets: if dual { 2 } else { 1 },
-                bytes: if local { 32 << 20 } else { 8 << 20 },
+                bytes: if !local {
+                    8 << 20
+                } else if dual {
+                    32 << 20
+                } else {
+                    (12 << 20) + (64 << 10)
+                },
             }));
             let mount = Mount {
                 source: origin.source.clone(),

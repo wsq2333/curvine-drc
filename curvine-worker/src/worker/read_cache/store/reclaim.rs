@@ -123,6 +123,15 @@ impl VolumeGuard {
             let current = self.checked_file(&self.pages.join(&name))?;
             require(Some(self.owner(&current, r.id, 1)?) == target.owner)?;
             let name = std::ffi::CString::new(name).map_err(|_| super::invalid())?;
+            #[cfg(feature = "drc-test-support")]
+            if self
+                .probe
+                .fail_delete
+                .load(std::sync::atomic::Ordering::Acquire)
+                == r.id
+            {
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
+            }
             // SAFETY: name is a single generated component in the pinned directory.
             if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
                 return Err(io::Error::last_os_error());
