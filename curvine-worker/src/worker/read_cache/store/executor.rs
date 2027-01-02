@@ -109,8 +109,8 @@ struct Writing {
     id: u64,
     until: Instant,
     hold: Option<Box<dyn Send>>,
-    _retained: Arc<Charge>,
     done: oneshot::Receiver<io::Result<Completion>>,
+    retained: Arc<Charge>,
 }
 const DELETE_SLOTS: usize = 2;
 const SLOW_DELETE: Duration = Duration::from_millis(250);
@@ -133,6 +133,15 @@ pub(super) struct Driver {
     pub dirty: Arc<parking_lot::Mutex<std::collections::BTreeSet<u64>>>,
     resume_fills: Instant,
     allowed: Access,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // Normal drain already reaped all writes. On isolation, discard holds
+        // and completion receivers (including any anonymous files) before
+        // either lane can block in join. Physical writers keep their charge.
+        self.active.clear();
+    }
 }
 
 impl Driver {
@@ -181,8 +190,8 @@ impl Driver {
                 id,
                 until: f.until,
                 hold: Some(f.hold),
-                _retained: retained,
                 done,
+                retained,
             });
         } else {
             self.c.retire(id)?;
@@ -209,11 +218,11 @@ impl Driver {
                             if current.hold.is_some() && (self.allowed)(&p.record.key) {
                                 self.c.bind(&p)?;
                                 let volume = self.c.volume.clone();
-                                if let Some(done) = self
-                                    .writers
-                                    .sender
-                                    .run(move || volume.assign(p).map(Completion::Named))
-                                {
+                                let charge = current.retained.clone();
+                                if let Some(done) = self.writers.sender.run(move || {
+                                    let _charge = charge;
+                                    volume.assign(p).map(Completion::Named)
+                                }) {
                                     current.done = done;
                                     continue;
                                 }
@@ -359,7 +368,14 @@ impl Driver {
 }
 #[cfg(all(test, feature = "drc-test-support"))]
 mod deletion_tests {
-    use super::super::{coordinator::fixture, crash::write, read::Pin, record::specimen, Mode};
+    use super::super::super::budget::Usage;
+    use super::super::{
+        coordinator::fixture,
+        crash::{self, write},
+        read::Pin,
+        record::specimen,
+        Mode,
+    };
     use super::*;
 
     fn driver(c: Coordinator) -> io::Result<Driver> {
@@ -372,6 +388,122 @@ mod deletion_tests {
             assert!(Instant::now() < until);
             d.reap()?;
             thread::yield_now();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn isolation_abandons_fills_before_waiting_for_a_stalled_delete() -> io::Result<()> {
+        use std::fs;
+        use tokio::time::timeout;
+
+        let guard = Duration::from_secs(5);
+        for fault in ["ownership", "lost", "intent_submit", "intent_ack"] {
+            let (_tmp, mut c) = fixture();
+            let a = write(&mut c, "a")?;
+            let b = write(&mut c, "b")?;
+            c.retire(a)?;
+            c.retire(b)?;
+            let spec = c.volume.spec.clone();
+            let pages = c.volume.pages.clone();
+            if fault == "ownership" {
+                fs::hard_link(pages.join(c.files[&b].name(false)), pages.join("sentinel"))?;
+            }
+            let healthy = c.healthy.clone();
+            let p = c.volume.probe.clone();
+            p.pause_delete(a, false);
+            let mut d = driver(c)?;
+            d.tick()?;
+            wait_for(&mut d, |_| p.delete_held(a))?;
+
+            // Hold a real writer in prepare or assign when the second delete fails.
+            // The two fixture publications left one coalesced staging notification.
+            timeout(guard, p.staged.notified()).await.unwrap();
+            let preparing = matches!(fault, "ownership" | "intent_submit");
+            p.pause_verify.store(preparing, Ordering::Release);
+            p.pause();
+            let usage = Usage::new(3);
+            let (hold, released) = oneshot::channel::<()>();
+            d.start(Fill {
+                key: specimen(1).key,
+                bytes: Bytes::from_static(b"abc"),
+                until: Instant::now() + Duration::from_secs(15),
+                hold: Box::new(hold),
+                reserved: usage.reserve(3).unwrap(),
+            })?;
+            timeout(guard, async {
+                loop {
+                    tokio::select! {
+                        _ = p.staged.notified() => return Ok::<_, io::Error>(()),
+                        _ = tokio::task::yield_now() => d.reap()?,
+                    }
+                }
+            })
+            .await
+            .unwrap()?;
+            let anonymous = || -> io::Result<usize> {
+                Ok(fs::read_dir("/proc/self/fd")?
+                    .flatten()
+                    .filter_map(|e| fs::read_link(e.path()).ok())
+                    .filter(|path| {
+                        path.parent() == Some(pages.as_path())
+                            && path
+                                .file_name()
+                                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"#"))
+                    })
+                    .count())
+            };
+            if preparing {
+                assert_eq!(anonymous()?, 1);
+            } else {
+                assert!(pages.join("0000000000000003.page").exists());
+            }
+            let (tx, pending) = mpsc::sync_channel(1);
+            if fault == "lost" {
+                d.garbage.sender = Submit(tx);
+            }
+            d.maintain_deletes(d.removing[0].started.unwrap() + SLOW_DELETE)?;
+            assert_eq!(d.removing[1].id, b);
+            drop(pending);
+            let (_sender, rx) = mpsc::channel();
+            let join = thread::spawn(move || {
+                if fault.starts_with("intent_") {
+                    crash::FAULT.set(Some(fault));
+                }
+                d.serve(rx)
+            });
+            let abandoned = timeout(guard, released).await;
+            let during_write = usage.used();
+            p.resume();
+            if abandoned.is_err() {
+                p.resume_delete(a);
+                join.join().unwrap().unwrap_err();
+                panic!("fill retained behind stalled delete: {fault}");
+            }
+            assert!(abandoned.unwrap().is_err());
+            assert!(!healthy.load(Ordering::Acquire));
+            assert_eq!(during_write, 3);
+            timeout(guard, async {
+                while usage.used() != 0 || anonymous()? != 0 {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .unwrap()?;
+            assert!(p.delete_held(a) && !join.is_finished());
+            assert!(matches!(
+                fs::File::open(&spec.root)?.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            assert_eq!(p.publications.load(Ordering::Acquire), 2);
+            p.resume_delete(a);
+            let error = join.join().unwrap().unwrap_err();
+            if fault.starts_with("intent_") {
+                assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
         }
         Ok(())
     }
@@ -460,7 +592,50 @@ mod deletion_tests {
     }
 
     #[test]
-    fn full_delete_slots_bound_eviction_and_drain_before_unlock() -> io::Result<()> {
+    fn full_delete_slots_do_not_hide_high_water() -> io::Result<()> {
+        for limit in ["bytes", "inodes", "entries"] {
+            let (_tmp, mut c) = fixture();
+            match limit {
+                "bytes" => c.ledger.limits.pages.bytes = 10 * 4096,
+                "inodes" => c.ledger.limits.pages.inodes = 10,
+                _ => c.ledger.limits.entries = 10,
+            }
+            for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+                write(&mut c, name)?;
+            }
+            let p = c.volume.probe.clone();
+            for id in [1, 2] {
+                c.retire(id)?;
+                p.pause_delete(id, false);
+            }
+            let mut d = driver(c)?;
+            d.tick()?;
+            d.maintain_deletes(d.removing[0].started.unwrap() + SLOW_DELETE)?;
+            wait_for(&mut d, |_| p.delete_held(1) && p.delete_held(2))?;
+            write(&mut d.c, "i")?;
+            // Do not call pressured() here. Sampling it would mask a missed peak.
+            for _ in 0..5 {
+                d.tick()?;
+                assert_eq!(d.c.ledger.total().inodes, 9);
+                assert_eq!(d.c.catalog.lock().len(), 7);
+            }
+            p.resume_delete(2);
+            wait_for(&mut d, |d| !d.c.files.contains_key(&2))?;
+            assert!(p.delete_held(1));
+            assert_eq!(d.c.ledger.total().inodes, 8);
+            let refused = d.c.begin(specimen(1).key, b"abc")?.is_none();
+            p.resume_delete(1);
+            assert!(refused, "{limit} pressure cleared at 80%");
+            assert_eq!(d.c.index.high, 9);
+            wait_for(&mut d, |d| d.removing.is_empty())?;
+            assert_eq!(d.c.ledger.total().inodes, 7);
+            assert!(d.c.begin(specimen(1).key, b"abc")?.is_some());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_delete_slots_bound_eviction_and_drain_before_unlock() -> io::Result<()> {
         let (_tmp, mut c) = fixture();
         for name in ["a", "b", "c", "d"] {
             write(&mut c, name)?;
@@ -487,13 +662,21 @@ mod deletion_tests {
         d.accepting.store(false, Ordering::Release);
         let join = thread::spawn(move || d.serve(mpsc::channel().1));
         p.resume_delete(1);
-        let reopen =
-            || Coordinator::recover(spec.clone(), Mode::OpenExisting, limits, 64, |_| true);
-        assert!(reopen().is_err());
+        tokio::time::timeout(Duration::from_secs(5), p.reclaimed.notified())
+            .await
+            .unwrap();
+        assert!(p.delete_held(2));
+        let root = std::fs::File::open(&spec.root)?;
+        assert!(matches!(
+            root.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         assert!(!join.is_finished());
         p.resume_delete(2);
         join.join().unwrap()?;
-        let c = reopen()?;
+        // Check the durable rows before recovery has a chance to repair them.
+        assert_eq!(crash::inventory_for(spec.clone())?, (2, 2, 2));
+        let c = Coordinator::recover(spec, Mode::OpenExisting, limits, 64, |_| true)?;
         assert_eq!(c.ledger.total().inodes, 2);
         assert!(c.files.contains_key(&3) && c.files.contains_key(&4));
         Ok(())

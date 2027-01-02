@@ -56,7 +56,8 @@ impl Clock {
     pub fn pressure(&mut self, used: Space, limit: Space) -> bool {
         let percent = |n: u64, d: u64, p: u128| u128::from(n) * 100 >= u128::from(d) * p;
         if percent(used.bytes, limit.bytes, 90) || percent(used.inodes, limit.inodes, 90) {
-            self.paused = true
+            self.paused = true;
+            self.need = None;
         }
         if u128::from(used.bytes) * 100 <= u128::from(limit.bytes) * 75
             && u128::from(used.inodes) * 100 <= u128::from(limit.inodes) * 75
@@ -82,7 +83,6 @@ impl Coordinator {
         let limit = self.limits();
         let pending = self.deletes.expected;
         if high {
-            self.clock.need = None;
             let above = |n: u64, d: u64| u128::from(n) * 100 > u128::from(d) * 75;
             return Ok(above(used.bytes - pending.bytes, limit.bytes)
                 || above(used.inodes - pending.inodes, limit.inodes));

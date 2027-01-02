@@ -124,6 +124,9 @@ impl Coordinator {
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("reserved");
         self.persist(w)?;
+        // Latch the peak at admission. Both deletion slots can be busy, and
+        // a refund may arrive before CLOCK next samples the ledger.
+        self.pressured();
         #[cfg(feature = "drc-test-support")]
         super::crash::cut("intent");
         self.index.high = id;

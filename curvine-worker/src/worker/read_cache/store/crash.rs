@@ -131,12 +131,16 @@ pub fn exercise(root: &Path, init: bool, replay: bool, hook: Hook) -> io::Result
 /// Independent read-only inventory for the crash driver. Do not run repair
 /// or use Coordinator accounting to establish the expected counts.
 pub fn inventory(root: &Path) -> io::Result<(usize, usize, usize)> {
+    inventory_for(spec(root)?)
+}
+
+pub(super) fn inventory_for(volume: VolumeSpec) -> io::Result<(usize, usize, usize)> {
     use super::{
         index::*,
         record::{Owner, Record, State},
         volume::VolumeGuard,
     };
-    let g = VolumeGuard::acquire(spec(root)?, Mode::OpenExisting)?;
+    let g = VolumeGuard::acquire(volume, Mode::OpenExisting)?;
     let db = Index::open(&g, Mode::OpenExisting, true)?;
     let mut files = std::collections::HashMap::new();
     let mut owners = std::collections::HashMap::new();
@@ -216,7 +220,7 @@ pub fn inspect(root: &Path) -> io::Result<bool> {
 }
 #[cfg(test)]
 thread_local! {
- static FAULT:Cell<Option<&'static str>>=const{ Cell::new(None) };
+ pub(super) static FAULT:Cell<Option<&'static str>>=const{ Cell::new(None) };
 }
 #[cfg(test)]
 pub(super) fn checkpoint(step: &str, healthy: &std::sync::atomic::AtomicBool) -> io::Result<()> {
