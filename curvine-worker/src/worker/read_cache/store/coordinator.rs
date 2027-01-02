@@ -103,10 +103,14 @@ use parking_lot::Mutex;
 pub(super) type Catalog = Arc<Mutex<HashMap<PageKey, Arc<Entry>>>>;
 pub(super) struct Entry {
     pub record: Record,
+    pub blocked: AtomicBool,
 }
 impl Entry {
     pub fn new(record: Record) -> Arc<Self> {
-        Arc::new(Self { record })
+        Arc::new(Self {
+            record,
+            blocked: AtomicBool::new(false),
+        })
     }
 }
 
@@ -149,6 +153,76 @@ impl Coordinator {
         self.files.insert(r.id, r.clone());
         map.insert(r.key.clone(), Entry::new(r));
         Ok(true)
+    }
+}
+impl Coordinator {
+    /// Only the current generation may remove the lookup row. Keep the file
+    /// record (and its full charge) even when no name has been created yet.
+    pub fn retire(&mut self, id: u64) -> io::Result<bool> {
+        self.ensure()?;
+        let Some(mut r) = self.files.get(&id).cloned() else {
+            return Ok(false);
+        };
+        if r.state == State::Retiring || self.current.get(&r.key) != Some(&r.id) {
+            return Ok(false);
+        }
+        let mut w = WriteBatch::new(&self.index.db);
+        let from = match r.state {
+            State::Writing => Stage::Writing,
+            State::Live => {
+                if let Some(e) = self.catalog.lock().get(&r.key) {
+                    require(e.record.id == r.id)?;
+                    e.blocked.store(true, Ordering::Release);
+                }
+                let key = r.key.encode_local_v1().ok_or_else(invalid)?;
+                let row = self
+                    .index
+                    .db
+                    .get_cf(PAGES, &key)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(invalid)?;
+                require(Record::decode(&row)? == r)?;
+                w.delete_cf(PAGES, key).map_err(io::Error::other)?;
+                Stage::Used
+            }
+            State::Retiring => return Ok(false),
+        };
+        r.state = State::Retiring;
+        w.put_cf(META, file_key(id), r.encode()?)
+            .map_err(io::Error::other)?;
+        self.persist(w)?;
+        self.ledger.change(id, from, Some(Stage::Deleting))?;
+        self.current.remove(&r.key);
+        self.catalog.lock().remove(&r.key);
+        self.files.insert(id, r);
+        Ok(true)
+    }
+}
+#[cfg(test)]
+mod retirement {
+    use super::super::record::specimen;
+    use super::*;
+    #[test]
+    fn late_completion_cannot_displace_successor() -> io::Result<()> {
+        let (_tmp, mut c) = fixture();
+        let key = specimen(1).key;
+        let a = c.begin(key.clone(), b"abc")?.unwrap();
+        let old = c.volume.stage(a.clone(), b"abc")?;
+        assert!(c.retire(a.id)?);
+        let b = c.begin(key.clone(), b"abc")?.unwrap();
+        assert!(b.id > a.id);
+        let staged = c.volume.stage(b.clone(), b"abc")?;
+        assert!(c.publish(staged, || true)?);
+        assert!(!c.publish(old, || true)?);
+        assert!(!c.retire(a.id)?);
+        let live = c.catalog.lock()[&key].clone();
+        assert_eq!(live.record.id, b.id);
+        assert_eq!(c.ledger.total().inodes, 2);
+        assert!(c.retire(b.id)?);
+        assert!(live.blocked.load(Ordering::Acquire));
+        assert!(c.catalog.lock().is_empty());
+        assert_eq!(c.ledger.buckets[Stage::Deleting as usize].inodes, 2);
+        Ok(())
     }
 }
 #[cfg(test)]
